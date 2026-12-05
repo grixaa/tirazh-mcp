@@ -3,12 +3,16 @@ from contextlib import closing
 from .database import connect
 
 
-def _open_database():
-    connection = connect()
+def ensure_payment_table(connection: sqlite3.Connection) -> None:
     connection.execute("""CREATE TABLE IF NOT EXISTS payments (
         order_id TEXT PRIMARY KEY, amount_rub INTEGER NOT NULL, status TEXT NOT NULL,
         payment_id TEXT, url TEXT
     )""")
+
+
+def _open_database():
+    connection = connect()
+    ensure_payment_table(connection)
     return connection
 
 

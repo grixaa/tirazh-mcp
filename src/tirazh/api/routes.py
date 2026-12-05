@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -18,6 +18,7 @@ from ..integrations.llm import interpret
 from ..integrations.yookassa import ReceiptRequiredError, call_payment_tool, check_payment, payment_link
 from ..storage import conversations
 from ..storage.payments import load_payment, mark_receipt_rejected, reserve_payment, save_payment, update_status
+from .browser_session import browser_key, require_order_access
 
 
 INDEX = Path(__file__).resolve().parents[1] / "web" / "index.html"
@@ -44,12 +45,12 @@ async def home():
 
 
 @router.post("/api/conversations")
-async def create_conversation(request: NewConversation):
-    profile = get_catalogs().get(request.catalog)
+async def create_conversation(payload: NewConversation, request: Request, response: Response):
+    profile = get_catalogs().get(payload.catalog)
     if profile is None:
         raise HTTPException(404, "Типография не найдена. Выберите профиль из списка.")
     session_id = uuid4().hex
-    conversations.create_conversation(session_id, Conversation(catalog=request.catalog))
+    conversations.create_conversation(session_id, Conversation(catalog=payload.catalog), browser_key(request, response))
     return {"id": session_id, "catalog": profile.title}
 
 
@@ -59,6 +60,24 @@ async def list_catalogs():
             for profile_id, profile in get_catalogs().items()]
 
 
+@router.get("/api/history")
+async def order_history(request: Request, response: Response, before: int | None = Query(default=None, ge=1)):
+    response.headers["Cache-Control"] = "private, no-store"
+    owner = browser_key(request)
+    page_size = 20
+    records = conversations.list_history(owner, before, page_size + 1) if owner else []
+    page = records[:page_size]
+    next_cursor = page[-1]["position"] if len(records) > page_size else None
+    profiles = get_catalogs()
+    items = []
+    for item in page:
+        public = {key: value for key, value in item.items() if key != "position"}
+        catalog = profiles.get(item["catalog"])
+        public["catalog_title"] = catalog.title if catalog else item["catalog"]
+        items.append(public)
+    return {"items": items, "next_cursor": next_cursor}
+
+
 def get_conversation(session_id: str) -> tuple[Conversation, int]:
     stored = conversations.load_conversation(session_id)
     if stored is None:
@@ -66,17 +85,26 @@ def get_conversation(session_id: str) -> tuple[Conversation, int]:
     return stored
 
 
-@router.get("/api/conversations/{session_id}")
+@router.get("/api/conversations/{session_id}", dependencies=[Depends(require_order_access)])
 async def conversation_status(session_id: str, response: Response):
     conversation, _ = get_conversation(session_id)
     response.headers["Cache-Control"] = "no-store"
     return {
         "catalog": conversation.catalog, "messages": conversation.messages,
         "offers": conversation.offers, "selected": conversation.selected,
+        "remembered": conversations.get_conversation_owner(session_id) is not None,
     }
 
 
-@router.post("/api/conversations/{session_id}/messages")
+@router.post("/api/conversations/{session_id}/remember", dependencies=[Depends(require_order_access)])
+async def remember_order(session_id: str, request: Request, response: Response):
+    owner = browser_key(request, response)
+    if not conversations.remember_conversation(session_id, owner):
+        raise HTTPException(404, "Заказ недоступен в этом браузере.")
+    return {"remembered": True}
+
+
+@router.post("/api/conversations/{session_id}/messages", dependencies=[Depends(require_order_access)])
 async def chat(session_id: str, request: ChatMessage):
     conversation, revision = get_conversation(session_id)
     text = request.message.strip()
@@ -121,7 +149,7 @@ async def chat(session_id: str, request: ChatMessage):
     return {"message": message, "offers": conversation.offers, "selected": conversation.selected}
 
 
-@router.post("/api/conversations/{session_id}/payment")
+@router.post("/api/conversations/{session_id}/payment", dependencies=[Depends(require_order_access)])
 async def start_payment(session_id: str, confirmation: PaymentConfirmation | None = None):
     existing = load_payment(session_id)
     if existing and existing["payment_id"]:
@@ -194,7 +222,7 @@ async def recover_payment(session_id: str, amount_rub: int) -> dict:
             "tools": ["get_payments", "get_payment"], "recovered": True}
 
 
-@router.get("/api/conversations/{session_id}/payment")
+@router.get("/api/conversations/{session_id}/payment", dependencies=[Depends(require_order_access)])
 async def payment_status(session_id: str, response: Response):
     response.headers["Cache-Control"] = "no-store"
     payment = load_payment(session_id)

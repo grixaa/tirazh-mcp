@@ -92,6 +92,13 @@
     #payment details { color: var(--muted); font-size: 13px; padding: 9px 2px 0; border-top: 1px solid var(--line); }
     #payment summary { cursor: pointer; }
     #payment ol { padding-left: 1.4rem; margin: 8px 0 0; }
+    .history-panel { margin-bottom: 20px; }
+    .history-body { padding: clamp(16px, 3vw, 24px); }
+    .history-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+    .history-item { width: 100%; display: grid; gap: 4px; text-align: left; }
+    .history-item small { color: var(--muted); font-weight: 400; }
+    .history-item[aria-current='true'] { border-color: var(--accent); background: var(--soft-accent); }
+    #history-more { margin-top: 12px; }
     #notice:not(:empty) { margin: 0 16px 16px; padding: 10px 12px; background: #fceff1; color: #86263a; border-radius: 9px; }
     [hidden] { display: none !important; }
     @media (max-width: 760px) {
@@ -113,6 +120,7 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true">Т</span>Тираж</div>
       <div class="actions">
         <select id="catalog" aria-label="Типография"></select>
+        <button id="history-toggle" type="button" aria-expanded="false" aria-controls="history-panel">Мои заказы</button>
         <button id="reset" type="button">Новый заказ</button>
       </div>
     </div>
@@ -122,6 +130,14 @@
       <h1>Заказ печати</h1>
       <p class="badge">Тестовый магазин</p>
     </div>
+    <section class="history-panel" id="history-panel" aria-labelledby="history-title" hidden>
+      <h2 id="history-title">История заказов</h2>
+      <div class="history-body">
+        <p id="history-summary" role="status"></p>
+        <ul class="history-list" id="history-list"></ul>
+        <button id="history-more" type="button" hidden>Показать ещё</button>
+      </div>
+    </section>
     <div class="layout">
       <section aria-labelledby="chat-title">
         <h2 id="chat-title">Переписка</h2>
@@ -164,6 +180,12 @@
     let paymentTimer;
     let paymentRequest;
     let profiles = [];
+    let historyCursor;
+    const orderStatuses = {
+      draft: 'Переписка', selected: 'Вариант выбран', creating: 'Проверяем платёж',
+      pending: 'Ожидает оплаты', waiting_for_capture: 'Ожидает подтверждения',
+      succeeded: 'Оплачено', canceled: 'Оплата отменена', receipt_rejected: 'Требуется повтор платежа',
+    };
 
     function node(tag, text) {
       const item = document.createElement(tag);
@@ -205,7 +227,7 @@
 
     function remember() {
       if (current.recovered) return;
-      try { sessionStorage.setItem(sessionKey, JSON.stringify(current)); }
+      try { sessionStorage.setItem(sessionKey, JSON.stringify({ id: current.id, payment: current.payment })); }
       catch { /* The current page remains usable if browser storage is disabled. */ }
     }
 
@@ -241,6 +263,7 @@
       payment.hidden = true;
       input.value = '';
       addMessage(greeting);
+      closeOrderHistory();
     }
 
     function renderOrder(result) {
@@ -381,49 +404,105 @@
       displayMessage('Открыт платёж по ранее созданному заказу. Для оформления другого заказа нажмите «Новый заказ».', false);
     }
 
-    async function restore() {
-      const saved = readHistory();
-      const order = new URLSearchParams(location.search).get('order');
-      if (/^[a-f0-9]{32}$/.test(order || '') && order !== saved?.id) {
-        conversation = order;
-        current = { id: order, catalog: get('catalog').value, messages: [], order: null, payment: null, recovered: true };
+    function prepareOrderView(id, catalog) {
+      clearTimeout(paymentTimer);
+      conversation = id;
+      current = { id, catalog, messages: [], order: null, payment: null };
+      get('chat').hidden = get('example').hidden = false;
+      log.replaceChildren();
+      input.value = '';
+      payment.replaceChildren();
+      payment.hidden = true;
+      showEmptyOffers('Предложения появятся после расчёта.');
+      get('order-title').textContent = 'Варианты заказа';
+    }
+
+    async function openOrder(id, saved = null) {
+      let stored;
+      try {
+        stored = await api(`conversations/${id}`);
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        const existingPayment = await api(`conversations/${id}/payment`);
+        prepareOrderView(id, get('catalog').value);
+        current.recovered = true;
         showRecoveredOrder();
-        renderPayment(await api(`conversations/${conversation}/payment`));
+        renderPayment(existingPayment);
         return;
       }
-      if (!saved?.id) {
-        await reset();
-        return;
-      }
-      current = saved;
-      conversation = current.id;
-      if (!current.recovered) {
-        try {
-          const stored = await api(`conversations/${conversation}`);
-          current.catalog = stored.catalog;
-          current.messages = [{ text: greeting, customer: false }, ...stored.messages];
-          current.order = stored.messages.length ? stored : null;
-          remember();
-        } catch (error) {
-          if (error.status !== 404) throw error;
-          if (!current.payment) get('notice').textContent = 'Этот заказ начат до обновления приложения. Для продолжения начните новый заказ.';
-        }
-      }
+      if (!stored.remembered && saved?.id === id) await api(`conversations/${id}/remember`, 'POST');
+      prepareOrderView(id, stored.catalog);
+      current.messages = [{ text: greeting, customer: false }, ...stored.messages];
+      current.order = stored.messages.length ? stored : null;
+      current.payment = saved?.id === id ? saved.payment : null;
       if ([...get('catalog').options].some(option => option.value === current.catalog)) {
         get('catalog').value = current.catalog;
       }
-      if (current.recovered) showRecoveredOrder();
       for (const message of current.messages) displayMessage(message.text, message.customer);
       if (current.order) renderOrder(current.order);
+      remember();
       if (current.payment) {
         renderPayment(current.payment);
-        if (['pending', 'creating'].includes(current.payment.status)) {
+        if (automaticPaymentStatuses.has(current.payment.status) || current.payment.status === 'creating') {
           await checkPayment(conversation);
         }
       } else if (current.order?.selected) {
         try { renderPayment(await api(`conversations/${conversation}/payment`)); }
         catch (error) { if (error.status !== 404) throw error; }
       }
+    }
+
+    async function restore() {
+      const saved = readHistory();
+      const order = new URLSearchParams(location.search).get('order');
+      const id = /^[a-f0-9]{32}$/.test(order || '') ? order : saved?.id;
+      if (!id) {
+        await reset();
+        return;
+      }
+      try {
+        await openOrder(id, saved);
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        await reset();
+        get('notice').textContent = 'Предыдущий заказ недоступен в этом браузере. Открыт новый заказ.';
+      }
+    }
+
+    function closeOrderHistory() {
+      get('history-panel').hidden = true;
+      get('history-toggle').setAttribute('aria-expanded', 'false');
+    }
+
+    async function showOrderHistory(append = false) {
+      const list = get('history-list');
+      get('history-panel').hidden = false;
+      get('history-toggle').setAttribute('aria-expanded', 'true');
+      get('history-summary').textContent = 'Загружаем заказы…';
+      if (!append) list.replaceChildren();
+      const result = await api(append && historyCursor ? `history?before=${historyCursor}` : 'history');
+      for (const order of result.items) {
+        const row = node('li', '');
+        const button = node('button', '');
+        button.type = 'button';
+        button.className = 'history-item';
+        if (order.id === conversation) button.setAttribute('aria-current', 'true');
+        const label = order.product ? `${order.product} · ${order.quantity} шт.` : `Заказ ${order.id.slice(0, 8)}`;
+        const fields = [order.catalog_title, orderStatuses[order.status] || order.status];
+        if (order.amount_rub != null) fields.push(`${money.format(order.amount_rub)} ₽`);
+        if (order.created_at) fields.push(date.format(new Date(order.created_at)));
+        button.append(node('strong', label), node('small', fields.join(' · ')));
+        button.onclick = () => run(async () => {
+          await openOrder(order.id, readHistory());
+          history.replaceState(null, '', `${location.pathname}?order=${order.id}`);
+          closeOrderHistory();
+        });
+        row.append(button);
+        list.append(row);
+      }
+      historyCursor = result.next_cursor;
+      get('history-more').hidden = !historyCursor;
+      get('history-summary').textContent = list.children.length ? '' : 'Здесь появятся заказы, по которым вы начали переписку.';
     }
 
     async function initialize() {
@@ -437,6 +516,11 @@
     }
 
     get('catalog').onchange = get('reset').onclick = () => run(reset);
+    get('history-toggle').onclick = () => run(() => {
+      if (!get('history-panel').hidden) closeOrderHistory();
+      else return showOrderHistory();
+    });
+    get('history-more').onclick = () => run(() => showOrderHistory(true));
     get('example').onclick = () => {
       const selectedProfile = profiles.find(profile => profile.id === get('catalog').value);
       input.value = selectedProfile?.example_request || defaultExample;
