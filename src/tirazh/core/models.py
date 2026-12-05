@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class RequestDetails(BaseModel):
+    product_id: str | None = Field(default=None, max_length=48)
+    attributes: dict[str, str | None] = Field(default_factory=dict)
     format: Literal["A4", "A5", "A6"] | None = None
     color: Literal["color", "bw"] | None = None
     sides: Literal[1, 2] | None = None
@@ -12,6 +14,13 @@ class RequestDetails(BaseModel):
     budget_rub: int | None = Field(default=None, gt=0, le=10_000_000)
     deadline: datetime | None = None
     deadline_date: date | None = None
+
+    @field_validator("attributes", mode="before")
+    @classmethod
+    def parse_attribute_values(cls, value: object) -> object:
+        if isinstance(value, dict):
+            return {key: str(item) if type(item) is int else item for key, item in value.items()}
+        return value
 
     @field_validator("sides", mode="before")
     @classmethod
@@ -46,9 +55,12 @@ class Interpretation(BaseModel):
 
 class Offer(BaseModel):
     id: str
-    format: str
-    color: str
-    sides: int
+    product_id: str = "flyers"
+    product_title: str = "Листовки"
+    specifications: dict[str, str] = Field(default_factory=dict)
+    format: str | None = None
+    color: str | None = None
+    sides: int | None = None
     quantity: int
     price_rub: int
     ready_at: datetime

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from ..core.catalog import MOSCOW
 from ..core.checkout import DISCOUNT_REPLY, apply_interpretation
 from ..core.models import Conversation, Message
-from ..core.profiles import get_catalogs
+from ..core.profiles import catalog_context, get_catalogs
 from ..integrations.llm import interpret
 from ..integrations.yookassa import ReceiptRequiredError, call_payment_tool, check_payment, payment_link
 from ..storage import conversations
@@ -55,7 +55,8 @@ async def create_conversation(request: NewConversation):
 
 @router.get("/api/catalogs")
 async def list_catalogs():
-    return [{"id": profile_id, "title": profile.title} for profile_id, profile in get_catalogs().items()]
+    return [{"id": profile_id, "title": profile.title, **({"example_request": profile.example_request} if profile.example_request else {})}
+            for profile_id, profile in get_catalogs().items()]
 
 
 def get_conversation(session_id: str) -> tuple[Conversation, int]:
@@ -84,10 +85,11 @@ async def chat(session_id: str, request: ChatMessage):
     had_selection = conversation.selected is not None
     payment = load_payment(session_id) if had_selection else None
     payment_locked = bool(payment and payment["status"] != "receipt_rejected")
-    if conversation.catalog not in get_catalogs():
+    profile = get_catalogs().get(conversation.catalog)
+    if profile is None:
         raise HTTPException(409, "Профиль этого заказа отключён. Выберите типографию и начните новый заказ.")
     try:
-        result = await interpret(text, conversation.details, conversation.offers, datetime.now(MOSCOW))
+        result = await interpret(text, conversation.details, conversation.offers, datetime.now(MOSCOW), catalog_context(profile))
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         log.warning("Провайдер модели вернул HTTP %d", status)
@@ -144,9 +146,10 @@ async def start_payment(session_id: str, confirmation: PaymentConfirmation | Non
         raise HTTPException(409, "Платёж уже запрошен. Проверьте результат перед повтором.")
 
     try:
+        product = f"{offer.product_title} {offer.format}" if offer.format else offer.product_title
         payload = await asyncio.wait_for(call_payment_tool("create_payment", {
             "amount": {"value": f"{offer.price_rub}.00", "currency": "RUB"},
-            "description": f"Тираж {session_id} · Листовки {offer.format}, {offer.quantity} шт.",
+            "description": f"Тираж {session_id} · {product[:64]}, {offer.quantity} шт.",
         }), timeout=25)
         check_payment(payload, offer.price_rub)
         url = payment_link(payload)

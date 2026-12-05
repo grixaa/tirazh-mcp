@@ -127,7 +127,7 @@
         <h2 id="chat-title">Переписка</h2>
         <div id="log" role="log" aria-live="polite"></div>
         <form id="chat">
-          <textarea id="message" rows="3" maxlength="2000" aria-label="Сообщение" placeholder="Что нужно напечатать?" required></textarea>
+          <textarea id="message" rows="3" maxlength="2000" aria-label="Сообщение" placeholder="Что хотите заказать?" required></textarea>
           <div class="compose-actions">
             <button id="example" type="button">Подставить пример заявки</button>
             <button class="primary" type="submit">Отправить</button>
@@ -153,7 +153,8 @@
     const money = new Intl.NumberFormat('ru-RU');
     const date = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow' });
     const sessionKey = 'tirazh.active-order.v1';
-    const greeting = 'Укажите формат, цветность, число сторон, тираж, желаемый срок и бюджет.';
+    const greeting = 'Опишите, что хотите заказать, сколько штук нужно, к какому сроку и на какой бюджет рассчитываете.';
+    const defaultExample = 'Нужно 100 цветных двусторонних листовок А5 завтра к 12:00. Бюджет до 5 000 ₽.';
     const paymentCheckInterval = 4000;
     const paymentCheckWindow = 120000;
     const automaticPaymentStatuses = new Set(['pending', 'waiting_for_capture']);
@@ -162,6 +163,7 @@
     let busy = false;
     let paymentTimer;
     let paymentRequest;
+    let profiles = [];
 
     function node(tag, text) {
       const item = document.createElement(tag);
@@ -254,13 +256,19 @@
         heading.className = 'offer-heading';
         const amount = node('strong', `${money.format(offer.price_rub)} ₽`);
         amount.className = 'amount';
-        heading.append(node('h3', `${offer.quantity} листовок`), amount);
-        const specifications = node('p', `${offer.format} · ${offer.color === 'color' ? 'цветная печать' : 'ч/б печать'} · ${offer.sides} стор.`);
+        heading.append(node('h3', `${offer.product_title || 'Листовки'} · ${offer.quantity} шт.`), amount);
+        const parameters = Object.entries(offer.specifications || {});
+        const summary = parameters.length
+          ? parameters.map(([label, value]) => `${label}: ${value}`).join(' · ')
+          : offer.format && `${offer.format} · ${offer.color === 'color' ? 'цветная печать' : 'ч/б печать'} · ${offer.sides} стор.`;
+        const specifications = node('p', summary || '');
         const deadline = node('p', `Готовность ${date.format(new Date(offer.ready_at))} мск`);
         specifications.className = deadline.className = 'offer-meta';
         const change = node('p', offer.change);
         change.className = 'offer-change';
-        card.append(heading, specifications, deadline, change);
+        card.append(heading);
+        if (summary) card.append(specifications);
+        card.append(deadline, change);
         offers.append(card);
       }
       if (!items.length) showEmptyOffers('Предложений пока нет.');
@@ -419,7 +427,7 @@
     }
 
     async function initialize() {
-      const profiles = await api('catalogs');
+      profiles = await api('catalogs');
       get('catalog').replaceChildren(...profiles.map(profile => {
         const option = node('option', profile.title);
         option.value = profile.id;
@@ -430,7 +438,8 @@
 
     get('catalog').onchange = get('reset').onclick = () => run(reset);
     get('example').onclick = () => {
-      input.value = 'Нужно 100 цветных двусторонних листовок А5 завтра к 12:00. Бюджет до 5 000 ₽.';
+      const selectedProfile = profiles.find(profile => profile.id === get('catalog').value);
+      input.value = selectedProfile?.example_request || defaultExample;
       input.focus();
     };
     get('chat').onsubmit = event => {
