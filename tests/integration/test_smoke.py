@@ -2,15 +2,17 @@ import asyncio
 import os
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 
 from tirazh.api import routes
 from tirazh.app import app
-from tirazh.core.models import Interpretation, RequestDetails
+from tirazh.core.catalog import MOSCOW
+from tirazh.core.models import Interpretation, Offer, RequestDetails
 from tirazh.integrations.yookassa import ReceiptRequiredError
 from tirazh.storage import payments
 
@@ -79,3 +81,49 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 status = await client.get(f"{root}/payment")
                 self.assertEqual(status.json()["status"], "succeeded")
                 self.assertEqual(calls, ["create_payment", "create_payment", "get_payment"])
+
+    async def test_missing_create_response_recovers_existing_payment_without_recreating(self):
+        order_id = uuid4().hex
+        order_url = f"/api/conversations/{order_id}/payment"
+        calls = []
+        pay = {
+            "id": "existing-payment", "status": "pending",
+            "amount": {"value": "4800.00", "currency": "RUB"},
+            "confirmation_url": "https://example.com/payment",
+            "description": f"Тираж {order_id} · Листовки A5, 80 шт.",
+        }
+
+        async def mcp(tool, arguments):
+            calls.append(tool)
+            if tool == "create_payment":
+                self.assertEqual(arguments["description"], pay["description"])
+                raise TimeoutError("response lost")
+            if tool == "get_payments":
+                if calls.count(tool) == 1:
+                    return {"items": [dict(pay, description="Иной заказ с той же суммой")]}
+                return {"items": [pay]}
+            self.assertEqual(arguments, {"id": pay["id"]})
+            return pay
+
+        conversation = routes.Conversation("central")
+        conversation.offers = [Offer(
+            id="central-80-fast", format="A5", color="color", sides=2, quantity=80,
+            price_rub=4800, ready_at=datetime.now(MOSCOW), change="Тираж 80 шт.",
+        )]
+        conversation.selected = "central-80-fast"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(payments, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "call_payment_tool", mcp),
+            patch.dict(routes.conversations, {order_id: conversation}),
+            patch.dict(os.environ, {"YOOKASSA_MCP_TOKEN": "test-fixture"}),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                self.assertEqual((await client.post(order_url)).json()["status"], "creating")
+                self.assertEqual((await client.get(order_url)).json()["status"], "creating")
+                self.assertEqual((await client.post(order_url)).status_code, 409)
+                recovered = (await client.get(order_url)).json()
+                self.assertTrue(recovered["recovered"])
+                self.assertEqual(recovered["url"], pay["confirmation_url"])
+                self.assertEqual((await client.post(order_url)).json()["payment_id"], pay["id"])
+        self.assertEqual(calls, ["create_payment", "get_payments", "get_payments", "get_payment"])

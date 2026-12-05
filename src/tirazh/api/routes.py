@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -16,7 +15,7 @@ from pydantic import BaseModel, Field
 from ..core.catalog import CATALOGS, MOSCOW, find_offers
 from ..core.models import Offer, RequestDetails
 from ..integrations.llm import interpret
-from ..integrations.yookassa import ReceiptRequiredError, call_payment_tool, check_payment
+from ..integrations.yookassa import ReceiptRequiredError, call_payment_tool, check_payment, payment_link
 from ..storage.payments import load_payment, mark_receipt_rejected, reserve_payment, save_payment, update_status
 
 
@@ -143,14 +142,11 @@ async def start_payment(session_id: str):
     try:
         payload = await asyncio.wait_for(call_payment_tool("create_payment", {
             "amount": {"value": f"{offer.price_rub}.00", "currency": "RUB"},
-            "description": f"Тираж {session_id[:8]} · Листовки {offer.format}, {offer.quantity} шт.",
+            "description": f"Тираж {session_id} · Листовки {offer.format}, {offer.quantity} шт.",
         }), timeout=25)
         check_payment(payload, offer.price_rub)
-        url = payload.get("confirmation_url")
-        if payload["status"] == "pending" and not url:
-            raise ValueError("Нет ссылки на оплату.")
-        if url and (urlsplit(url).scheme != "https" or not urlsplit(url).hostname):
-            raise ValueError("Некорректная ссылка на оплату.")
+        url = payment_link(payload)
+        payment = save_payment(session_id, payload["id"], payload["status"], url)
     except ReceiptRequiredError as exc:
         mark_receipt_rejected(session_id)
         raise HTTPException(
@@ -160,21 +156,48 @@ async def start_payment(session_id: str):
         ) from exc
     except Exception as exc:
         log.warning("Создание платежа %s требует сверки: %s", session_id[:8], type(exc).__name__)
-        raise HTTPException(502, "Результат создания неизвестен. Проверьте платёж в кабинете ЮKassa.") from exc
+        return {"status": "creating", "tools": ["create_payment"]}
+    return {"status": payment["status"], "payment_id": payment["payment_id"], "url": payment["url"],
+            "tools": ["create_payment"]}
 
-    save_payment(session_id, payload["id"], payload["status"], url)
-    return {"status": payload["status"], "payment_id": payload["id"], "url": url}
+
+async def recover_payment(session_id: str, amount_rub: int) -> dict:
+    reference = f"Тираж {session_id} · "
+    arguments = {"limit": 50}
+    matches = set()
+    for _ in range(2):
+        page = await call_payment_tool("get_payments", arguments)
+        for item in page["items"]:
+            if item.get("id") and str(item.get("description", "")).startswith(reference):
+                check_payment(item, amount_rub)
+                matches.add(item["id"])
+        if not page.get("next_cursor"):
+            break
+        arguments["cursor"] = page["next_cursor"]
+    if not matches:
+        return {"status": "creating", "tools": ["get_payments"]}
+    if len(matches) != 1:
+        raise ValueError("Найдено несколько платежей с номером заказа.")
+
+    payment_id = matches.pop()
+    payload = await call_payment_tool("get_payment", {"id": payment_id})
+    check_payment(payload, amount_rub, payment_id)
+    payment = save_payment(session_id, payment_id, payload["status"], payment_link(payload))
+    return {"status": payment["status"], "payment_id": payment["payment_id"], "url": payment["url"],
+            "tools": ["get_payments", "get_payment"], "recovered": True}
 
 
 @router.get("/api/conversations/{session_id}/payment")
 async def payment_status(session_id: str):
     payment = load_payment(session_id)
-    if not payment or not payment["payment_id"]:
+    if not payment or payment["status"] == "receipt_rejected":
         raise HTTPException(404, "Зарегистрированный платёж пока не найден.")
     try:
+        if not payment["payment_id"]:
+            return await asyncio.wait_for(recover_payment(session_id, payment["amount_rub"]), timeout=15)
         payload = await asyncio.wait_for(call_payment_tool("get_payment", {"id": payment["payment_id"]}), timeout=15)
         check_payment(payload, payment["amount_rub"], payment["payment_id"])
     except Exception as exc:
         raise HTTPException(502, "ЮKassa не подтвердила статус. Повторите проверку.") from exc
     status = update_status(session_id, payload["status"])
-    return {"status": status, "payment_id": payment["payment_id"], "url": payment["url"]}
+    return {"status": status, "payment_id": payment["payment_id"], "url": payment["url"], "tools": ["get_payment"]}

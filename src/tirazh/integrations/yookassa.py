@@ -1,6 +1,7 @@
 import json
 import os
 from decimal import Decimal
+from urllib.parse import urlsplit
 
 
 MCP_URL = "https://mcp.yookassa.ru/hackathon"
@@ -27,7 +28,8 @@ async def call_payment_tool(name: str, arguments: dict) -> dict:
         if name == "create_payment" and {"invalid_request", "receipt"} <= error_fields:
             raise ReceiptRequiredError("ЮKassa отклонила платёж из-за данных чека.")
         raise RuntimeError(f"ЮKassa вернула ошибку инструмента {name}.")
-    if isinstance(result.structuredContent, dict) and "id" in result.structuredContent:
+    expected_key = "items" if name == "get_payments" else "id"
+    if isinstance(result.structuredContent, dict) and expected_key in result.structuredContent:
         return result.structuredContent
     for item in result.content:
         if item.type == "text":
@@ -35,9 +37,9 @@ async def call_payment_tool(name: str, arguments: dict) -> dict:
                 value = json.loads(item.text)
             except ValueError:
                 continue
-            if isinstance(value, dict) and "id" in value:
+            if isinstance(value, dict) and expected_key in value:
                 return value
-    raise RuntimeError("Ответ ЮKassa не содержит объекта платежа.")
+    raise RuntimeError(f"В ответе ЮKassa на {name} отсутствует поле {expected_key}.")
 
 
 def check_payment(payload: dict, amount: int, payment_id: str | None = None):
@@ -47,3 +49,14 @@ def check_payment(payload: dict, amount: int, payment_id: str | None = None):
         raise ValueError("Не совпадает сумма платежа.")
     if payload["status"] not in {"pending", "waiting_for_capture", "succeeded", "canceled"}:
         raise ValueError("Неизвестный статус платежа.")
+
+
+def payment_link(payload: dict) -> str | None:
+    url = payload.get("confirmation_url")
+    if payload["status"] == "pending" and not url:
+        raise ValueError("Нет ссылки на оплату.")
+    if url:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("Некорректная ссылка на оплату.")
+    return url
