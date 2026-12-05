@@ -10,12 +10,13 @@ from uuid import uuid4
 import httpx
 
 from tirazh.api import routes
+from tirazh.api.browser_session import COOKIE
 from tirazh.app import app
 from tirazh.core.catalog import MOSCOW, find_offers
 from tirazh.core.models import Conversation, Interpretation, Offer, RequestDetails
 from tirazh.integrations.yookassa import ReceiptRequiredError
 from tirazh.storage import conversations, database
-from tirazh.storage.payments import reserve_payment
+from tirazh.storage.payments import reserve_payment, save_payment
 
 
 class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
@@ -459,3 +460,52 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 offers = find_offers("shop", details, now)
             self.assertEqual([(offer.id, offer.price_rub) for offer in offers], [("gloss", 6000)])
             self.assertEqual(offers[0].specifications, {"Диаметр": "40 мм", "Покрытие": "глянцевое"})
+
+    async def test_history_persists_by_browser_and_orders_are_private(self):
+        async def model(*args):
+            return Interpretation(intent="greeting")
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+        ):
+            transport = httpx.ASGITransport(app=app)
+            base = "http://localhost"
+            async with httpx.AsyncClient(transport=transport, base_url=base) as owner:
+                created = await owner.post("/api/conversations", json={"catalog": "central"})
+                order_id = created.json()["id"]
+                cookie = owner.cookies.get(COOKIE)
+                self.assertTrue(cookie)
+                self.assertIn("HttpOnly", created.headers["set-cookie"])
+                root = f"/api/conversations/{order_id}"
+                await owner.post(f"{root}/messages", json={"message": "Привет"})
+                _, revision = conversations.load_conversation(order_id)
+                self.assertTrue(reserve_payment(order_id, 4800, revision)[0])
+                save_payment(order_id, "private-payment", "succeeded", None)
+                await owner.post("/api/conversations", json={"catalog": "central"})
+            async with httpx.AsyncClient(transport=transport, base_url=base, cookies={COOKIE: cookie}) as reopened:
+                response = await reopened.get("/api/history")
+                self.assertEqual(response.headers["cache-control"], "private, no-store")
+                rows = response.json()["items"]
+                self.assertEqual([(row["id"], row["status"], row["amount_rub"]) for row in rows], [(order_id, "succeeded", 4800)])
+                self.assertEqual((await reopened.get(root)).json()["messages"][0]["text"], "Привет")
+            async with httpx.AsyncClient(transport=transport, base_url=base) as other:
+                await other.post("/api/conversations", json={"catalog": "north"})
+                self.assertEqual((await other.get("/api/history")).json()["items"], [])
+                self.assertEqual((await other.get(root)).status_code, 404)
+                self.assertEqual((await other.get(f"{root}/payment")).status_code, 404)
+                self.assertEqual((await other.post(f"{root}/messages", json={"message": "Привет"})).status_code, 404)
+                self.assertEqual((await other.post(f"{root}/remember")).status_code, 404)
+
+    async def test_legacy_conversation_can_be_remembered_once(self):
+        order_id = uuid4().hex
+        root = f"/api/conversations/{order_id}"
+        with tempfile.TemporaryDirectory() as directory, patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"):
+            conversations.create_conversation(order_id, Conversation(catalog="north"))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                self.assertFalse((await client.get(root)).json()["remembered"])
+                self.assertTrue((await client.post(f"{root}/remember")).json()["remembered"])
+                self.assertTrue((await client.get(root)).json()["remembered"])
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as other:
+                self.assertEqual((await other.post(f"{root}/remember")).status_code, 404)
