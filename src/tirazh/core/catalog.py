@@ -1,10 +1,21 @@
 from datetime import datetime, timedelta, timezone
 
 from .models import Offer, RequestDetails
-from .profiles import get_catalogs
+from .profiles import PriceRow, get_catalogs
 
 
 MOSCOW = timezone(timedelta(hours=3))
+
+
+def matching_prices(catalog: str, details: RequestDetails, now: datetime) -> list[tuple[PriceRow, datetime]]:
+    matches = []
+    for row in get_catalogs()[catalog].prices:
+        if (row.format, row.color, row.sides) != (details.format, details.color, details.sides):
+            continue
+        ready_at = (now + timedelta(days=row.days)).replace(hour=row.hour, minute=0, second=0, microsecond=0)
+        if ready_at > now:
+            matches.append((row, ready_at))
+    return matches
 
 
 def find_offers(catalog: str, details: RequestDetails, now: datetime) -> list[Offer]:
@@ -13,13 +24,8 @@ def find_offers(catalog: str, details: RequestDetails, now: datetime) -> list[Of
 
     exact = []
     alternatives = {}
-    for row in get_catalogs()[catalog].prices:
-        if (row.format, row.color, row.sides) != (details.format, details.color, details.sides):
-            continue
+    for row, ready_at in matching_prices(catalog, details, now):
         quantity, price = row.quantity, row.price_rub
-        ready_at = (now + timedelta(days=row.days)).replace(hour=row.hour, minute=0, second=0, microsecond=0)
-        if ready_at <= now:
-            continue
         differences = {}
         if quantity != details.quantity:
             differences["quantity"] = f"Тираж {quantity} вместо {details.quantity} шт."

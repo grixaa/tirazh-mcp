@@ -28,10 +28,14 @@ def load_conversation(order_id: str) -> tuple[Conversation, int] | None:
     return Conversation.model_validate_json(row["state"]), row["revision"]
 
 
-def save_conversation(order_id: str, revision: int, conversation: Conversation) -> bool:
+def save_conversation(order_id: str, revision: int, conversation: Conversation, *, require_unpaid: bool = False) -> bool:
+    query = "UPDATE conversations SET state = ?, revision = revision + 1 WHERE id = ? AND revision = ?"
+    if require_unpaid:
+        query += """ AND NOT EXISTS (
+            SELECT 1 FROM payments WHERE order_id = conversations.id AND status != 'receipt_rejected'
+        )"""
     with closing(_open_database()) as database, database:
         updated = database.execute(
-            "UPDATE conversations SET state = ?, revision = revision + 1 WHERE id = ? AND revision = ?",
-            (conversation.model_dump_json(), order_id, revision),
+            query, (conversation.model_dump_json(), order_id, revision),
         ).rowcount
     return updated == 1

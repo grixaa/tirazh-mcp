@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ..core.catalog import MOSCOW
-from ..core.checkout import apply_interpretation
+from ..core.checkout import DISCOUNT_REPLY, apply_interpretation
 from ..core.models import Conversation, Message
 from ..core.profiles import get_catalogs
 from ..integrations.llm import interpret
@@ -31,6 +31,11 @@ class NewConversation(BaseModel):
 
 class ChatMessage(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
+
+
+class PaymentConfirmation(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=80)
+    price_rub: int = Field(gt=0)
 
 
 @router.get("/", include_in_schema=False)
@@ -76,56 +81,66 @@ async def chat(session_id: str, request: ChatMessage):
     text = request.message.strip()
     if not text:
         raise HTTPException(422, "Введите сообщение.")
-    if conversation.selected:
-        message = "Вариант выбран. Проверьте условия или начните новый заказ."
-    else:
-        if conversation.catalog not in get_catalogs():
-            raise HTTPException(409, "Профиль этого заказа отключён. Выберите типографию и начните новый заказ.")
-        try:
-            result = await interpret(text, conversation.details, conversation.offers, datetime.now(MOSCOW))
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            log.warning("Провайдер модели вернул HTTP %d", status)
-            messages = {
-                401: "Провайдер отклонил ключ модели. Проверьте LLM_API_KEY.",
-                403: "Провайдер запретил доступ к модели. Проверьте доступ для ключа.",
-                404: "Провайдер не нашёл модель или адрес API. Проверьте LLM_MODEL и LLM_BASE_URL.",
-                429: "Провайдер ограничил запросы к модели. Проверьте квоту или попробуйте позднее.",
-                503: "Провайдер модели временно недоступен. Повторите сообщение.",
-            }
-            raise HTTPException(502, messages.get(status, "Провайдер вернул ошибку при запросе к модели.")) from exc
-        except Exception as exc:
-            log.warning("Не удалось обработать сообщение: %s", type(exc).__name__)
-            if not os.getenv("LLM_BASE_URL") or not os.getenv("LLM_MODEL"):
-                raise HTTPException(503, "Укажите LLM_BASE_URL и LLM_MODEL в локальном .env.") from exc
-            raise HTTPException(502, "Модель не ответила корректно. Повторите сообщение.") from exc
+    had_selection = conversation.selected is not None
+    payment = load_payment(session_id) if had_selection else None
+    payment_locked = bool(payment and payment["status"] != "receipt_rejected")
+    if conversation.catalog not in get_catalogs():
+        raise HTTPException(409, "Профиль этого заказа отключён. Выберите типографию и начните новый заказ.")
+    try:
+        result = await interpret(text, conversation.details, conversation.offers, datetime.now(MOSCOW))
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        log.warning("Провайдер модели вернул HTTP %d", status)
+        messages = {
+            401: "Провайдер отклонил ключ модели. Проверьте LLM_API_KEY.",
+            403: "Провайдер запретил доступ к модели. Проверьте доступ для ключа.",
+            404: "Провайдер не нашёл модель или адрес API. Проверьте LLM_MODEL и LLM_BASE_URL.",
+            429: "Провайдер ограничил запросы к модели. Проверьте квоту или попробуйте позднее.",
+            503: "Провайдер модели временно недоступен. Повторите сообщение.",
+        }
+        raise HTTPException(502, messages.get(status, "Провайдер вернул ошибку при запросе к модели.")) from exc
+    except Exception as exc:
+        log.warning("Не удалось обработать сообщение: %s", type(exc).__name__)
+        if not os.getenv("LLM_BASE_URL") or not os.getenv("LLM_MODEL"):
+            raise HTTPException(503, "Укажите LLM_BASE_URL и LLM_MODEL в локальном .env.") from exc
+        raise HTTPException(502, "Модель не ответила корректно. Повторите сообщение.") from exc
 
-        message = apply_interpretation(conversation, result, datetime.now(MOSCOW))
+
+    if payment_locked and result.intent in {"update", "select", "stop"}:
+        message = "Платёж уже запрошен. Чтобы изменить условия, начните новый заказ."
+    else:
+        message = apply_interpretation(conversation, result, text, datetime.now(MOSCOW))
+    if result.asks_discount and result.intent != "discount":
+        message += f" {DISCOUNT_REPLY}"
 
     conversation.messages.extend((Message(text=text, customer=True), Message(text=message, customer=False)))
-    if not conversations.save_conversation(session_id, revision, conversation):
+    if not conversations.save_conversation(session_id, revision, conversation, require_unpaid=had_selection and not payment_locked):
         raise HTTPException(409, "Переписка обновилась в другой вкладке. Обновите страницу и повторите сообщение.")
     return {"message": message, "offers": conversation.offers, "selected": conversation.selected}
 
 
 @router.post("/api/conversations/{session_id}/payment")
-async def start_payment(session_id: str):
+async def start_payment(session_id: str, confirmation: PaymentConfirmation | None = None):
     existing = load_payment(session_id)
     if existing and existing["payment_id"]:
         return {key: existing[key] for key in ("status", "payment_id", "url")}
-    conversation, _ = get_conversation(session_id)
+    conversation, revision = get_conversation(session_id)
     offer = next((offer for offer in conversation.offers if offer.id == conversation.selected), None)
     if offer is None:
         raise HTTPException(409, "Сначала выберите вариант заказа.")
+    if confirmation and (confirmation.offer_id, confirmation.price_rub) != (offer.id, offer.price_rub):
+        raise HTTPException(409, "Показанный вариант изменился. Обновите страницу и подтвердите актуальную сумму.")
     if offer.ready_at <= datetime.now(MOSCOW):
         raise HTTPException(409, "Срок готовности уже прошёл. Начните новый заказ с актуальным сроком.")
     if not os.getenv("YOOKASSA_MCP_TOKEN"):
         raise HTTPException(503, "Укажите YOOKASSA_MCP_TOKEN в локальном .env.")
 
-    claimed, payment = reserve_payment(session_id, offer.price_rub)
+    claimed, payment = reserve_payment(session_id, offer.price_rub, revision)
     if not claimed:
         if payment and payment["payment_id"]:
             return {key: payment[key] for key in ("status", "payment_id", "url")}
+        if payment is None or payment["status"] == "receipt_rejected":
+            raise HTTPException(409, "Условия заказа изменились. Обновите страницу и проверьте выбранный вариант.")
         raise HTTPException(409, "Платёж уже запрошен. Проверьте результат перед повтором.")
 
     try:

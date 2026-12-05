@@ -5,62 +5,142 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Тираж — заказ печати</title>
   <style>
-    :root { font-family: 'Segoe UI', sans-serif; color: #18392e; background: #eef1e8; }
+    :root {
+      font-family: Inter, 'Segoe UI', sans-serif;
+      color: #18213a;
+      background: #f2f5fc;
+      --paper: #fff;
+      --muted: #526078;
+      --line: #dce4f1;
+      --accent: #254ac4;
+      --accent-hover: #1d3b9e;
+      --soft-accent: #ebf0ff;
+      --radius: 18px;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; }
-    main { max-width: 980px; margin: auto; padding: 36px 22px; }
-    header, .actions, form { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-    header { justify-content: space-between; margin-bottom: 24px; }
-    h1 { margin: 0; font-size: clamp(38px, 7vw, 66px); letter-spacing: -.07em; }
-    h2 { margin: 0 0 14px; font-size: 22px; }
-    h3 { margin: 0; font-size: 21px; }
+    body { margin: 0; min-height: 100vh; }
+    .topbar { background: var(--paper); border-bottom: 1px solid var(--line); }
+    .topbar-inner, main { max-width: 1200px; margin: auto; padding-inline: clamp(16px, 4vw, 40px); }
+    .topbar-inner, .brand, .actions, .compose-actions { display: flex; gap: 12px; align-items: center; }
+    .topbar-inner { min-height: 72px; padding-block: 12px; justify-content: space-between; }
+    .brand { font-size: 20px; font-weight: 750; white-space: nowrap; letter-spacing: -.04em; }
+    .brand-mark {
+      display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px;
+      background: var(--accent); color: white; font-size: 20px; font-weight: 750;
+    }
+    .actions { flex-wrap: wrap; justify-content: end; }
+    main { padding-block: clamp(24px, 5vw, 48px) 44px; }
+    .page-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; margin-bottom: 22px; }
+    h1 { margin: 0; font-size: clamp(30px, 5vw, 45px); font-weight: 750; letter-spacing: -.045em; }
+    h2 { margin: 0; font-size: 20px; letter-spacing: -.025em; }
     p { margin: 0; }
-    .layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 20px; }
-    section { background: #fffdf6; border: 1px solid #d1d9cc; border-radius: 18px; padding: 20px; }
-    #log { min-height: 240px; max-height: 400px; overflow: auto; display: grid; align-content: start; gap: 10px; }
-    .message { padding: 11px 14px; background: #ecf0e6; border-radius: 12px; line-height: 1.45; overflow-wrap: anywhere; }
-    .customer { background: #d6e7da; margin-left: 24px; }
-    #example { margin: 12px 0; }
-    textarea { width: 100%; resize: vertical; padding: 12px; border: 1px solid #899d8b; border-radius: 9px; }
+    .badge { background: #e9edf7; border-radius: 999px; color: #404d66; padding: 5px 10px; font-size: 12px; font-weight: 650; }
+    .layout { display: grid; align-items: start; grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr); gap: 20px; }
+    section { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+    section > h2 { padding: 19px clamp(16px, 3vw, 24px); border-bottom: 1px solid var(--line); }
+    #log {
+      min-height: 245px; max-height: 415px; padding: clamp(16px, 3vw, 24px); overflow: auto;
+      display: flex; flex-direction: column; align-items: flex-start; gap: 12px;
+    }
+    .message {
+      max-width: min(90%, 62ch); flex: none; padding: 12px 14px; background: #f0f3f9; border-radius: 14px 14px 14px 4px;
+      line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap;
+    }
+    .customer { align-self: flex-end; background: var(--soft-accent); border-radius: 14px 14px 4px 14px; }
+    #chat { display: grid; gap: 10px; padding: 15px clamp(16px, 3vw, 24px) 20px; border-top: 1px solid var(--line); }
+    .compose-actions { justify-content: space-between; flex-wrap: wrap; }
+    textarea {
+      width: 100%; min-height: 82px; resize: vertical; padding: 12px 14px; border: 1px solid #c9d4e7;
+      border-radius: 12px; background: #fafbff; color: inherit; line-height: 1.4;
+    }
+    textarea::placeholder { color: #54647e; }
     button, textarea, select { font: inherit; }
-    button, select, a.pay { padding: 9px 12px; border: 1px solid #708979; border-radius: 8px; background: #fffdf6; color: #18392e; }
+    button, select, a.pay {
+      min-height: 42px; padding: 9px 13px; border: 1px solid var(--line); border-radius: 10px;
+      background: var(--paper); color: inherit; font-weight: 600;
+    }
     button, select { cursor: pointer; }
-    button:disabled { cursor: wait; opacity: .65; }
-    button.primary, a.pay { background: #254f3e; color: white; text-decoration: none; }
-    #offers { display: grid; gap: 12px; }
-    article { padding: 14px; border: 1px solid #d1d9cc; border-radius: 11px; display: grid; gap: 6px; }
-    #payment { margin-top: 14px; display: grid; gap: 10px; }
-    #payment details { font-size: .9rem; }
-    #payment ol { padding-left: 1.4rem; margin-bottom: 0; }
-    #notice { margin-top: 12px; color: #913829; }
+    button:hover:not(:disabled), select:hover:not(:disabled) { background: #f0f4ff; }
+    button:disabled, select:disabled { cursor: wait; opacity: .65; }
+    :is(button, select, textarea, a, summary):focus-visible { outline: 3px solid #6789fc; outline-offset: 2px; }
+    button.primary, a.pay { background: var(--accent); border-color: var(--accent); color: white; text-decoration: none; }
+    button.primary:hover:not(:disabled), a.pay:hover { background: var(--accent-hover); }
+    #example { color: var(--accent); font-size: 14px; }
+    .order-body { padding: clamp(16px, 3vw, 24px); }
+    #offers { display: grid; gap: 11px; }
+    .empty { padding: 21px 14px; border: 1px dashed #c8d4ea; border-radius: 12px; color: var(--muted); text-align: center; }
+    article { padding: 14px; border: 1px solid var(--line); border-radius: 13px; display: grid; gap: 5px; }
+    article[data-selected] { border-color: #8fa6f1; background: #f8faff; }
+    .offer-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+    .offer-heading h3 { margin: 0; font-size: 17px; }
+    .amount { color: #17264c; font-size: 25px; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
+    .offer-meta { color: var(--muted); line-height: 1.45; font-size: 13px; }
+    .offer-change {
+      justify-self: start; margin-top: 4px; padding: 4px 8px; border-radius: 6px;
+      background: var(--soft-accent); color: #253f9a; font-size: 12px; font-weight: 650;
+    }
+    #payment { margin-top: 16px; display: grid; gap: 10px; }
+    #payment > p { color: var(--muted); font-size: 13px; line-height: 1.45; }
+    .payment-status {
+      padding: 11px 12px; border-radius: 10px; background: #edf1fa; color: #394765;
+      font-size: 14px; font-weight: 700;
+    }
+    .payment-status[data-status='succeeded'] { background: #e6f5ed; color: #17623f; }
+    .payment-status[data-status='canceled'] { background: #fcecee; color: #8f2438; }
+    a.pay { display: flex; align-items: center; justify-content: space-between; }
+    a.pay::after { content: '↗'; margin-left: 14px; }
+    #payment details { color: var(--muted); font-size: 13px; padding: 9px 2px 0; border-top: 1px solid var(--line); }
+    #payment summary { cursor: pointer; }
+    #payment ol { padding-left: 1.4rem; margin: 8px 0 0; }
+    #notice:not(:empty) { margin: 0 16px 16px; padding: 10px 12px; background: #fceff1; color: #86263a; border-radius: 9px; }
     [hidden] { display: none !important; }
-    @media (max-width: 700px) { .layout { grid-template-columns: 1fr; } }
+    @media (max-width: 760px) {
+      .layout { grid-template-columns: 1fr; }
+      #log { min-height: 180px; max-height: 330px; }
+    }
+    @media (max-width: 490px) {
+      .topbar-inner { flex-wrap: wrap; }
+      .actions { width: 100%; justify-content: start; }
+      .actions select { flex: 1; min-width: 0; }
+      .message { max-width: 95%; }
+      .compose-actions { gap: 8px; }
+    }
   </style>
 </head>
 <body>
-  <main>
-    <header>
-      <div><h1>Тираж</h1><p>Заказ печати листовок</p></div>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Т</span>Тираж</div>
       <div class="actions">
         <select id="catalog" aria-label="Типография"></select>
         <button id="reset" type="button">Новый заказ</button>
       </div>
-    </header>
+    </div>
+  </header>
+  <main>
+    <div class="page-heading">
+      <h1>Заказ печати</h1>
+      <p class="badge">Тестовый магазин</p>
+    </div>
     <div class="layout">
       <section aria-labelledby="chat-title">
         <h2 id="chat-title">Переписка</h2>
         <div id="log" role="log" aria-live="polite"></div>
-        <button id="example" type="button">Подставить пример заявки</button>
         <form id="chat">
           <textarea id="message" rows="3" maxlength="2000" aria-label="Сообщение" placeholder="Что нужно напечатать?" required></textarea>
-          <button class="primary" type="submit">Отправить</button>
+          <div class="compose-actions">
+            <button id="example" type="button">Подставить пример заявки</button>
+            <button class="primary" type="submit">Отправить</button>
+          </div>
         </form>
         <p id="notice" role="status"></p>
       </section>
       <section aria-labelledby="order-title">
         <h2 id="order-title">Варианты заказа</h2>
-        <div id="offers"><p>Предложения появятся после расчёта.</p></div>
-        <div id="payment" aria-live="polite" hidden></div>
+        <div class="order-body">
+          <div id="offers"><p class="empty">Предложения появятся после расчёта.</p></div>
+          <div id="payment" aria-live="polite" hidden></div>
+        </div>
       </section>
     </div>
   </main>
@@ -87,6 +167,12 @@
       const item = document.createElement(tag);
       item.textContent = text;
       return item;
+    }
+
+    function showEmptyOffers(text) {
+      const empty = node('p', text);
+      empty.className = 'empty';
+      offers.replaceChildren(empty);
     }
 
     async function api(path, method = 'GET', data) {
@@ -147,7 +233,7 @@
       if (new URLSearchParams(location.search).has('order')) history.replaceState(null, '', location.pathname);
       get('chat').hidden = get('example').hidden = false;
       log.replaceChildren();
-      offers.replaceChildren(node('p', 'Предложения появятся после расчёта.'));
+      showEmptyOffers('Предложения появятся после расчёта.');
       get('order-title').textContent = 'Варианты заказа';
       payment.replaceChildren();
       payment.hidden = true;
@@ -163,21 +249,34 @@
       const items = result.selected ? result.offers.filter(offer => offer.id === result.selected) : result.offers;
       for (const offer of items) {
         const card = document.createElement('article');
-        card.append(
-          node('h3', `${offer.quantity} шт. · ${money.format(offer.price_rub)} ₽`),
-          node('p', `${offer.format} · ${offer.color === 'color' ? 'цветная печать' : 'ч/б печать'} · ${offer.sides} стор.`),
-          node('p', `Готовность ${date.format(new Date(offer.ready_at))} мск`),
-          node('p', offer.change),
-        );
+        if (result.selected) card.dataset.selected = '';
+        const heading = document.createElement('div');
+        heading.className = 'offer-heading';
+        const amount = node('strong', `${money.format(offer.price_rub)} ₽`);
+        amount.className = 'amount';
+        heading.append(node('h3', `${offer.quantity} листовок`), amount);
+        const specifications = node('p', `${offer.format} · ${offer.color === 'color' ? 'цветная печать' : 'ч/б печать'} · ${offer.sides} стор.`);
+        const deadline = node('p', `Готовность ${date.format(new Date(offer.ready_at))} мск`);
+        specifications.className = deadline.className = 'offer-meta';
+        const change = node('p', offer.change);
+        change.className = 'offer-change';
+        card.append(heading, specifications, deadline, change);
         offers.append(card);
       }
-      if (!items.length) offers.append(node('p', 'Предложений пока нет.'));
+      if (!items.length) showEmptyOffers('Предложений пока нет.');
       if (result.selected && !current.payment) {
+        const selected = items[0];
+        if (!selected) return;
         const button = node('button', 'Получить ссылку на оплату');
         button.className = 'primary';
-        button.onclick = () => run(async () => renderPayment(await api(`conversations/${conversation}/payment`, 'POST')));
+        button.onclick = () => run(async () => renderPayment(await api(`conversations/${conversation}/payment`, 'POST', {
+          offer_id: selected.id, price_rub: selected.price_rub,
+        })));
         payment.hidden = false;
         payment.replaceChildren(button);
+      } else if (!result.selected && !current.payment) {
+        payment.hidden = true;
+        payment.replaceChildren();
       }
     }
 
@@ -197,7 +296,10 @@
         succeeded: 'Оплачено · подтверждено ЮKassa',
         canceled: 'Оплата отменена',
       };
-      payment.replaceChildren(node('strong', labels[result.status] || result.status));
+      const paymentState = node('strong', labels[result.status] || result.status);
+      paymentState.className = 'payment-status';
+      paymentState.dataset.status = result.status;
+      payment.replaceChildren(paymentState);
       if (recovered) payment.append(node('p', 'Платёж найден в истории ЮKassa. Используем его для этого заказа.'));
       if (result.url && result.status === 'pending') {
         const link = node('a', 'Оплатить в ЮKassa');

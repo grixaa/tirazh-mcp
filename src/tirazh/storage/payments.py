@@ -12,13 +12,14 @@ def _open_database():
     return connection
 
 
-def reserve_payment(order_id: str, amount_rub: int) -> tuple[bool, sqlite3.Row | None]:
+def reserve_payment(order_id: str, amount_rub: int, revision: int) -> tuple[bool, sqlite3.Row | None]:
     with closing(_open_database()) as database, database:
         claimed = database.execute(
-            """INSERT INTO payments VALUES (?, ?, 'creating', NULL, NULL)
-            ON CONFLICT(order_id) DO UPDATE SET status = 'creating'
+            """INSERT INTO payments (order_id, amount_rub, status, payment_id, url)
+            SELECT id, ?, 'creating', NULL, NULL FROM conversations WHERE id = ? AND revision = ?
+            ON CONFLICT(order_id) DO UPDATE SET status = 'creating', amount_rub = excluded.amount_rub
             WHERE payments.status = 'receipt_rejected' AND payments.payment_id IS NULL""",
-            (order_id, amount_rub),
+            (amount_rub, order_id, revision),
         ).rowcount
         previous = None if claimed else database.execute(
             "SELECT * FROM payments WHERE order_id = ?", (order_id,),

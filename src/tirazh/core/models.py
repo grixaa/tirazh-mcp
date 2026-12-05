@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class RequestDetails(BaseModel):
@@ -11,6 +11,7 @@ class RequestDetails(BaseModel):
     quantity: int | None = Field(default=None, gt=0, le=100_000)
     budget_rub: int | None = Field(default=None, gt=0, le=10_000_000)
     deadline: datetime | None = None
+    deadline_date: date | None = None
 
     @field_validator("sides", mode="before")
     @classmethod
@@ -21,9 +22,26 @@ class RequestDetails(BaseModel):
 
 
 class Interpretation(BaseModel):
+    intent: Literal["update", "select", "greeting", "small_talk", "stop", "price", "unit_price", "discount", "unsupported"] = "update"
     details: RequestDetails = Field(default_factory=RequestDetails)
-    selected_offer_id: str | None = None
-    unsupported_request: bool = False
+    selected_offer_id: str | None = Field(default=None, max_length=80)
+    confirmation_text: str | None = Field(default=None, max_length=2000)
+    asks_discount: bool = False
+    invalid_budget: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_budget(cls, value: object) -> object:
+        if isinstance(value, dict) and isinstance(value.get("details"), dict):
+            details = value["details"]
+            raw = details.get("budget_rub")
+            try:
+                invalid = raw is not None and int(raw) <= 0
+            except (ValueError, TypeError, OverflowError):
+                invalid = False
+            if invalid:
+                return {**value, "invalid_budget": True, "details": {**details, "budget_rub": None}}
+        return value
 
 
 class Offer(BaseModel):
