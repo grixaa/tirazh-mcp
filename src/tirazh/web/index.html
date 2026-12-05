@@ -77,9 +77,14 @@
     const date = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow' });
     const sessionKey = 'tirazh.active-order.v1';
     const greeting = 'Укажите формат, цветность, число сторон, тираж, желаемый срок и бюджет.';
+    const paymentCheckInterval = 4000;
+    const paymentCheckWindow = 120000;
+    const automaticPaymentStatuses = new Set(['pending', 'waiting_for_capture']);
     let conversation;
     let current;
     let busy = false;
+    let paymentTimer;
+    let paymentRequest;
 
     function node(tag, text) {
       const item = document.createElement(tag);
@@ -139,6 +144,7 @@
 
     async function reset() {
       conversation = (await api('conversations', 'POST', { catalog: get('catalog').value })).id;
+      clearTimeout(paymentTimer);
       current = { id: conversation, catalog: get('catalog').value, messages: [], order: null, payment: null };
       if (new URLSearchParams(location.search).has('order')) history.replaceState(null, '', location.pathname);
       get('chat').hidden = get('example').hidden = false;
@@ -180,7 +186,10 @@
     function renderPayment(result) {
       const tools = [...new Set([...(current.payment?.tools ?? []), ...(result.tools ?? [])])];
       const recovered = result.recovered || current.payment?.recovered || false;
-      current.payment = { ...result, tools, recovered };
+      const checkUntil = automaticPaymentStatuses.has(result.status)
+        ? (current.payment?.checkUntil ?? Date.now() + paymentCheckWindow)
+        : null;
+      current.payment = { ...result, tools, recovered, checkUntil };
       remember();
       payment.hidden = false;
       const labels = {
@@ -202,8 +211,13 @@
       }
       if (!['succeeded', 'canceled'].includes(result.status)) {
         const check = node('button', result.status === 'creating' ? 'Найти платёж в ЮKassa' : 'Проверить оплату');
-        check.onclick = () => run(async () => renderPayment(await api(`conversations/${conversation}/payment`)));
+        check.onclick = () => run(() => checkPayment(conversation));
         payment.append(check);
+      }
+      if (checkUntil) {
+        const status = node('p', 'Статус обновляется автоматически.');
+        status.id = 'automatic-check';
+        payment.append(status);
       }
       if (tools.length) {
         const trace = document.createElement('details');
@@ -212,6 +226,44 @@
         trace.append(node('summary', 'Вызовы MCP ЮKassa'), list);
         payment.append(trace);
       }
+      schedulePaymentCheck();
+    }
+
+    async function checkPayment(orderId) {
+      if (paymentRequest?.id === orderId) return paymentRequest.promise;
+      const request = { id: orderId };
+      paymentRequest = request;
+      request.promise = api(`conversations/${orderId}/payment`)
+        .then(result => { if (conversation === orderId) renderPayment(result); })
+        .finally(() => { if (paymentRequest === request) paymentRequest = null; });
+      return request.promise;
+    }
+
+    function schedulePaymentCheck() {
+      clearTimeout(paymentTimer);
+      const until = current?.payment?.checkUntil;
+      if (!until) return;
+      const remaining = until - Date.now();
+      if (remaining <= 0) {
+        const hint = get('automatic-check');
+        if (hint) hint.textContent = 'Автопроверка завершена. Статус можно проверить вручную.';
+        return;
+      }
+
+      const orderId = conversation;
+      paymentTimer = setTimeout(async () => {
+        if (conversation !== orderId) return;
+        if (Date.now() >= until) {
+          schedulePaymentCheck();
+          return;
+        }
+        if (busy) {
+          schedulePaymentCheck();
+          return;
+        }
+        try { await checkPayment(orderId); }
+        catch { if (conversation === orderId) schedulePaymentCheck(); }
+      }, Math.min(paymentCheckInterval, remaining));
     }
 
     function showRecoveredOrder() {
@@ -256,7 +308,7 @@
       if (current.payment) {
         renderPayment(current.payment);
         if (['pending', 'creating'].includes(current.payment.status)) {
-          renderPayment(await api(`conversations/${conversation}/payment`));
+          await checkPayment(conversation);
         }
       } else if (current.order?.selected) {
         try { renderPayment(await api(`conversations/${conversation}/payment`)); }
