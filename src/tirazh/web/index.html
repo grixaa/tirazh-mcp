@@ -42,10 +42,7 @@
     <header>
       <div><h1>Тираж</h1><p>Заказ печати листовок</p></div>
       <div class="actions">
-        <select id="catalog" aria-label="Типография">
-          <option value="central">Центральная типография</option>
-          <option value="north">Северная типография</option>
-        </select>
+        <select id="catalog" aria-label="Типография"></select>
         <button id="reset" type="button">Новый заказ</button>
       </div>
     </header>
@@ -143,6 +140,7 @@
     }
 
     async function reset() {
+      if (!get('catalog').value) throw new Error('Доступные типографии ещё не загружены. Обновите страницу.');
       conversation = (await api('conversations', 'POST', { catalog: get('catalog').value })).id;
       clearTimeout(paymentTimer);
       current = { id: conversation, catalog: get('catalog').value, messages: [], order: null, payment: null };
@@ -301,7 +299,9 @@
           if (!current.payment) get('notice').textContent = 'Этот заказ начат до обновления приложения. Для продолжения начните новый заказ.';
         }
       }
-      get('catalog').value = current.catalog;
+      if ([...get('catalog').options].some(option => option.value === current.catalog)) {
+        get('catalog').value = current.catalog;
+      }
       if (current.recovered) showRecoveredOrder();
       for (const message of current.messages) displayMessage(message.text, message.customer);
       if (current.order) renderOrder(current.order);
@@ -314,6 +314,16 @@
         try { renderPayment(await api(`conversations/${conversation}/payment`)); }
         catch (error) { if (error.status !== 404) throw error; }
       }
+    }
+
+    async function initialize() {
+      const profiles = await api('catalogs');
+      get('catalog').replaceChildren(...profiles.map(profile => {
+        const option = node('option', profile.title);
+        option.value = profile.id;
+        return option;
+      }));
+      await restore();
     }
 
     get('catalog').onchange = get('reset').onclick = () => run(reset);
@@ -333,7 +343,7 @@
         renderOrder(result);
       });
     };
-    run(restore);
+    run(initialize);
   </script>
 </body>
 </html>

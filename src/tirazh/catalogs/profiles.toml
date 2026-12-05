@@ -1,0 +1,7 @@
+[profiles.central]
+title = "Центральная типография"
+csv = "central.csv"
+
+[profiles.north]
+title = "Северная типография"
+csv = "north.csv"

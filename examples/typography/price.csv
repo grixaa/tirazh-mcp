@@ -1,0 +1,4 @@
+id,format,color,sides,quantity,price_rub,days,hour
+vector-a5-80-fast,A5,color,2,80,4300,1,10
+vector-a5-100-fast,A5,color,2,100,4700,1,10
+vector-a5-100-standard,A5,color,2,100,3800,1,16
