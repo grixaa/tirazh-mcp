@@ -7,7 +7,7 @@ import httpx
 from ..core.models import Interpretation
 
 
-async def interpret(message, details, offers, now):
+async def interpret(message, details, offers, now, catalog_products):
     base_url = os.getenv("LLM_BASE_URL")
     model = os.getenv("LLM_MODEL")
     if not base_url or not model:
@@ -17,19 +17,25 @@ async def interpret(message, details, offers, now):
         "moscow_time": now.isoformat(),
         "previous_details": details.model_dump(mode="json"),
         "offers": [offer.model_dump(mode="json") for offer in offers],
+        "catalog_products": catalog_products,
         "customer_message": message,
     }
-    instructions = """Определи намерение клиента типографии. Верни один JSON-объект, без текста для клиента.
+    instructions = """Определи намерение клиента типографии по её каталогу. Верни один JSON-объект, без текста для клиента.
 Поля: intent, details, selected_offer_id, confirmation_text, asks_discount, invalid_budget.
 Допустимые intent:
 - update — заявка, повтор заявки, изменение требований или ответ на уточнение.
 - select — клиент явно принимает конкретный существующий вариант из offers без изменения условий.
 - greeting — только приветствие. small_talk — короткая светская реплика. stop — клиент хочет прекратить оформление.
-- price — вопрос о полной цене указанного тиража. unit_price — сколько стоит одна листовка или цена за штуку.
+- price — вопрос о полной цене указанного тиража. unit_price — сколько стоит одна единица товара или цена за штуку.
 - discount — только вопрос о скидке. unsupported — запрос о другом продукте или вне тематики типографии.
 
 В details передавай только явно добавленные или изменённые поля, учитывая previous_details.
-Ключи: format (A4/A5/A6 латиницей), color (color/bw), sides (целое 1/2), quantity, budget_rub, deadline, deadline_date.
+Ключи: product_id, attributes, quantity, budget_rub, deadline, deadline_date.
+Выбирай product_id только из catalog_products по названию и синонимам. Не угадывай товар, если название неоднозначно.
+В attributes передавай словарь явно указанных свойств товара, ключи и значения бери из catalog_products.
+Если клиент назвал параметр, которого нет среди доступных значений, передай его как написал клиент, чтобы показать отсутствие такого варианта.
+При смене товара передавай только параметры и количество, которые клиент явно указал для нового товара.
+Для старого прайса листовок допустимы также format (A4/A5/A6 латиницей), color (color/bw), sides (целое 1/2).
 Числа передавай целыми. У поля, которое клиент не менял, ключ должен отсутствовать. Если клиент явно убирает условие, передай null.
 Если бюджет отрицательный или нулевой, укажи invalid_budget=true и не подставляй положительное значение.
 Относительные даты вычисляй от moscow_time. Если клиент назвал дату без времени, верни deadline_date в YYYY-MM-DD,

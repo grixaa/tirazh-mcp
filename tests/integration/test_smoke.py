@@ -11,7 +11,7 @@ import httpx
 
 from tirazh.api import routes
 from tirazh.app import app
-from tirazh.core.catalog import MOSCOW
+from tirazh.core.catalog import MOSCOW, find_offers
 from tirazh.core.models import Conversation, Interpretation, Offer, RequestDetails
 from tirazh.integrations.yookassa import ReceiptRequiredError
 from tirazh.storage import conversations, database
@@ -25,7 +25,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
     async def test_conflicting_offer_can_be_paid_once(self):
         calls = []
 
-        async def model(message, details, offers, now):
+        async def model(message, details, offers, now, catalog_products):
             if message == "80 хватит, беру":
                 return Interpretation(intent="select", selected_offer_id="central-80-fast", confirmation_text=message)
             if message == "Нужны листовки":
@@ -185,7 +185,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
     async def test_external_configuration_drives_quote_and_payment(self):
         example = Path(__file__).resolve().parents[2] / "examples" / "typography" / "profiles.toml"
 
-        async def model(message, details, offers, now):
+        async def model(message, details, offers, now, catalog_products):
             if message == "Беру":
                 return Interpretation(intent="select", selected_offer_id="vector-a5-100-fast", confirmation_text=message)
             return Interpretation(details=RequestDetails(
@@ -223,7 +223,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
     async def test_greeting_refusal_invalid_budget_and_price_question(self):
         model_calls = []
 
-        async def model(message, details, offers, now):
+        async def model(message, details, offers, now, catalog_products):
             model_calls.append(message)
             if message == "привет":
                 return Interpretation(intent="greeting")
@@ -263,7 +263,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(model_calls), 5)
 
     async def test_repeating_a_quote_does_not_select_it_and_prepayment_edits_are_allowed(self):
-        async def model(message, details, offers, now):
+        async def model(message, details, offers, now, catalog_products):
             if message == "как дела?":
                 return Interpretation(intent="small_talk")
             if message == "будет скидка?":
@@ -316,7 +316,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
     async def test_date_without_time_stays_unresolved_across_budget_and_quantity_updates(self):
         now = datetime(2026, 12, 5, 14, tzinfo=MOSCOW)
 
-        async def model(text, details, offers, current_time):
+        async def model(text, details, offers, current_time, catalog_products):
             if text == "дата поменялась на 10.12.26":
                 return Interpretation(details=RequestDetails(deadline_date=date(2026, 12, 10)))
             if text == "бюджет увеличился до 10000":
@@ -353,7 +353,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
         calls = []
         now = datetime(2026, 12, 5, 14, tzinfo=MOSCOW)
 
-        async def model(text, details, offers, current_time):
+        async def model(text, details, offers, current_time, catalog_products):
             calls.append(text)
             if "лситовка" in text:
                 return Interpretation(intent="unit_price")
@@ -383,3 +383,79 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
             details = conversations.load_conversation(order_id)[0].details
             self.assertEqual((details.quantity, details.budget_rub), (20, 1000))
             self.assertEqual(len(calls), 2)
+
+    async def test_merch_catalog_switches_product_attributes_and_prices(self):
+        async def model(message, details, offers, now, catalog_products):
+            self.assertEqual(set(catalog_products), {"tshirt", "mug"})
+            if message == "футболки":
+                return Interpretation(details=RequestDetails(
+                    product_id="tshirt", quantity=10, budget_rub=12000,
+                    deadline=(now + timedelta(days=1)).replace(hour=16, minute=0),
+                    attributes={"shirt_size": "M", "base_color": "белый", "print_side": "спереди"},
+                ))
+            if message == "а на кружках?":
+                return Interpretation(details=RequestDetails(product_id="mug"))
+            if message == "беру за 4900":
+                return Interpretation(intent="select", selected_offer_id="mug-white-330-10", confirmation_text=message)
+            return Interpretation(details=RequestDetails(quantity=10, attributes={"volume": "330 мл", "base_color": "белый"}))
+
+        async def mcp(tool, arguments):
+            self.assertEqual(tool, "create_payment")
+            self.assertEqual(arguments["amount"], {"currency": "RUB", "value": "4900.00"})
+            self.assertIn("Кружки с принтом", arguments["description"])
+            return {
+                "id": "mug-payment", "status": "pending", "amount": arguments["amount"],
+                "confirmation_url": "https://example.com/mug-payment",
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+            patch.object(routes, "call_payment_tool", mcp),
+            patch.dict(os.environ, {"YOOKASSA_MCP_TOKEN": "fixture"}),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                profiles = (await client.get("/api/catalogs")).json()
+                self.assertTrue(any(profile["id"] == "merch" and "футболок" in profile["example_request"] for profile in profiles))
+                order = (await client.post("/api/conversations", json={"catalog": "merch"})).json()["id"]
+                root = f"/api/conversations/{order}"
+
+                async def send(message):
+                    response = await client.post(f"{root}/messages", json={"message": message})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return response.json()
+
+                shirts = (await send("футболки"))["offers"]
+                self.assertEqual(shirts[0]["price_rub"], 9500)
+                self.assertEqual(shirts[0]["specifications"]["Размер"], "M")
+                changed = await send("а на кружках?")
+                self.assertIn("объём", changed["message"])
+                self.assertNotIn("размер", changed["message"])
+                self.assertEqual(conversations.load_conversation(order)[0].details.attributes, {})
+                mugs = (await send("10 белых 330 мл"))["offers"]
+                self.assertEqual(mugs[0]["specifications"], {"Объём": "330 мл", "Цвет основы": "белый"})
+                self.assertEqual((await send("беру за 4900"))["selected"], "mug-white-330-10")
+                payment = await client.post(f"{root}/payment", json={"offer_id": "mug-white-330-10", "price_rub": 4900})
+                self.assertEqual(payment.json()["payment_id"], "mug-payment")
+
+    async def test_external_product_can_define_its_own_attributes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "profiles.toml"
+            config.write_text(
+                '[profiles.shop]\ntitle="Значки"\ncsv="price.csv"\n'
+                '[profiles.shop.products.badge]\ntitle="Значок"\n'
+                'attributes={diameter="Диаметр", finish="Покрытие"}\n', encoding="utf-8",
+            )
+            config.with_name("price.csv").write_text(
+                "id,product_id,quantity,price_rub,days,hour,diameter,finish\n"
+                "matte,badge,50,5000,1,10,40 мм,матовое\n"
+                "gloss,badge,50,6000,1,10,40 мм,глянцевое\n", encoding="utf-8",
+            )
+            now = datetime(2026, 12, 5, 14, tzinfo=MOSCOW)
+            details = RequestDetails(quantity=50, deadline=now + timedelta(days=1),
+                                     attributes={"diameter": "40 мм", "finish": "глянцевое"})
+            with patch.dict(os.environ, {"TIRAZH_CATALOG_CONFIG": str(config)}):
+                offers = find_offers("shop", details, now)
+            self.assertEqual([(offer.id, offer.price_rub) for offer in offers], [("gloss", 6000)])
+            self.assertEqual(offers[0].specifications, {"Диаметр": "40 мм", "Покрытие": "глянцевое"})

@@ -5,3 +5,20 @@ csv = "central.csv"
 [profiles.north]
 title = "Северная типография"
 csv = "north.csv"
+
+[profiles.merch]
+title = "Студия принтов"
+csv = "merch.csv"
+example_request = "Нужно 10 белых футболок размера M с принтом спереди, завтра к 16:00. Бюджет до 12 000 ₽."
+
+[profiles.merch.products.tshirt]
+title = "Футболки с принтом"
+aliases = ["футболка", "футболки", "печать на футболках"]
+unit_label = "одна футболка"
+attributes = { shirt_size = "Размер", base_color = "Цвет основы", print_side = "Расположение принта" }
+
+[profiles.merch.products.mug]
+title = "Кружки с принтом"
+aliases = ["кружка", "кружки", "печать на кружках"]
+unit_label = "одна кружка"
+attributes = { volume = "Объём", base_color = "Цвет основы" }

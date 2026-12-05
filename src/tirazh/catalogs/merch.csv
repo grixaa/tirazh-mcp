@@ -1,0 +1,8 @@
+id,product_id,quantity,price_rub,days,hour,shirt_size,base_color,print_side,volume
+tee-white-m-front-10,tshirt,10,9500,1,14,M,белый,спереди,
+tee-white-m-front-20,tshirt,20,17200,2,15,M,белый,спереди,
+tee-black-l-front-10,tshirt,10,11000,1,16,L,чёрный,спереди,
+tee-white-m-back-10,tshirt,10,10200,1,16,M,белый,сзади,
+mug-white-330-10,mug,10,4900,1,13,,белый,,330 мл
+mug-white-330-20,mug,20,8800,1,16,,белый,,330 мл
+mug-white-450-10,mug,10,6100,2,12,,белый,,450 мл
