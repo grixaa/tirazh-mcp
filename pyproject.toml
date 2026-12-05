@@ -22,4 +22,4 @@ where = ["src"]
 namespaces = false
 
 [tool.setuptools.package-data]
-tirazh = ["catalogs/*.csv", "web/*.html"]
+tirazh = ["catalogs/*.csv", "catalogs/*.toml", "web/*.html"]

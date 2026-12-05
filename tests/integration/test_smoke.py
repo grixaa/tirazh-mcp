@@ -18,6 +18,9 @@ from tirazh.storage import conversations, database
 
 
 class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"TIRAZH_CATALOG_CONFIG": ""}))
+
     async def test_conflicting_offer_can_be_paid_once(self):
         calls = []
 
@@ -171,3 +174,41 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 result = await client.post(f"/api/conversations/{order_id}/payment")
         self.assertEqual(result.status_code, 409)
         mcp.assert_not_called()
+
+    async def test_external_configuration_drives_quote_and_payment(self):
+        example = Path(__file__).resolve().parents[2] / "examples" / "typography" / "profiles.toml"
+
+        async def model(message, details, offers, now):
+            if message == "Беру":
+                return Interpretation(selected_offer_id="vector-a5-100-fast")
+            return Interpretation(details=RequestDetails(
+                format="A5", color="color", sides=2, quantity=100, budget_rub=5000,
+                deadline=(now + timedelta(days=1)).replace(hour=12, minute=0),
+            ))
+
+        async def mcp(tool, arguments):
+            self.assertEqual(tool, "create_payment")
+            self.assertEqual(arguments["amount"], {"value": "4700.00", "currency": "RUB"})
+            return {
+                "id": "vector-payment", "status": "pending", "amount": arguments["amount"],
+                "confirmation_url": "https://example.com/vector-payment",
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+            patch.object(routes, "call_payment_tool", mcp),
+            patch.dict(os.environ, {"TIRAZH_CATALOG_CONFIG": str(example), "YOOKASSA_MCP_TOKEN": "fixture"}),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                self.assertEqual((await client.get("/api/catalogs")).json(), [{"id": "vector", "title": "Типография Вектор"}])
+                self.assertEqual((await client.post("/api/conversations", json={"catalog": "central"})).status_code, 404)
+                order = await client.post("/api/conversations", json={"catalog": "vector"})
+                self.assertEqual(order.json()["catalog"], "Типография Вектор")
+                root = f"/api/conversations/{order.json()['id']}"
+                quote = await client.post(f"{root}/messages", json={"message": "100 листовок"})
+                self.assertEqual([offer["price_rub"] for offer in quote.json()["offers"]], [4700])
+                await client.post(f"{root}/messages", json={"message": "Беру"})
+                payment = await client.post(f"{root}/payment")
+                self.assertEqual(payment.json()["payment_id"], "vector-payment")

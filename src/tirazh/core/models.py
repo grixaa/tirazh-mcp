@@ -43,7 +43,7 @@ class Message(BaseModel):
 
 
 class Conversation(BaseModel):
-    catalog: Literal["central", "north"]
+    catalog: str
     details: RequestDetails = Field(default_factory=RequestDetails)
     offers: list[Offer] = Field(default_factory=list)
     selected: str | None = None

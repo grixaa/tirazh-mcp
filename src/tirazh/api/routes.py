@@ -3,7 +3,6 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -11,9 +10,10 @@ from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from ..core.catalog import CATALOGS, MOSCOW
+from ..core.catalog import MOSCOW
 from ..core.checkout import apply_interpretation
 from ..core.models import Conversation, Message
+from ..core.profiles import get_catalogs
 from ..integrations.llm import interpret
 from ..integrations.yookassa import ReceiptRequiredError, call_payment_tool, check_payment, payment_link
 from ..storage import conversations
@@ -26,7 +26,7 @@ router = APIRouter()
 
 
 class NewConversation(BaseModel):
-    catalog: Literal["central", "north"]
+    catalog: str = Field(min_length=1, max_length=48)
 
 
 class ChatMessage(BaseModel):
@@ -40,9 +40,17 @@ async def home():
 
 @router.post("/api/conversations")
 async def create_conversation(request: NewConversation):
+    profile = get_catalogs().get(request.catalog)
+    if profile is None:
+        raise HTTPException(404, "Типография не найдена. Выберите профиль из списка.")
     session_id = uuid4().hex
     conversations.create_conversation(session_id, Conversation(catalog=request.catalog))
-    return {"id": session_id, "catalog": CATALOGS[request.catalog]}
+    return {"id": session_id, "catalog": profile.title}
+
+
+@router.get("/api/catalogs")
+async def list_catalogs():
+    return [{"id": profile_id, "title": profile.title} for profile_id, profile in get_catalogs().items()]
 
 
 def get_conversation(session_id: str) -> tuple[Conversation, int]:
@@ -71,6 +79,8 @@ async def chat(session_id: str, request: ChatMessage):
     if conversation.selected:
         message = "Вариант выбран. Проверьте условия или начните новый заказ."
     else:
+        if conversation.catalog not in get_catalogs():
+            raise HTTPException(409, "Профиль этого заказа отключён. Выберите типографию и начните новый заказ.")
         try:
             result = await interpret(text, conversation.details, conversation.offers, datetime.now(MOSCOW))
         except httpx.HTTPStatusError as exc:
