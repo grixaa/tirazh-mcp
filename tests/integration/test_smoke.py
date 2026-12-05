@@ -2,7 +2,7 @@ import asyncio
 import os
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -15,6 +15,7 @@ from tirazh.core.catalog import MOSCOW
 from tirazh.core.models import Conversation, Interpretation, Offer, RequestDetails
 from tirazh.integrations.yookassa import ReceiptRequiredError
 from tirazh.storage import conversations, database
+from tirazh.storage.payments import reserve_payment
 
 
 class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
@@ -26,7 +27,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
 
         async def model(message, details, offers, now):
             if message == "80 хватит, беру":
-                return Interpretation(selected_offer_id="central-80-fast")
+                return Interpretation(intent="select", selected_offer_id="central-80-fast", confirmation_text=message)
             if message == "Нужны листовки":
                 return Interpretation()
             return Interpretation(details=RequestDetails(
@@ -78,12 +79,18 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 restored = (await client.get(root)).json()
                 self.assertEqual(restored["selected"], "central-80-fast")
                 self.assertEqual(restored["messages"][-2]["text"], "80 хватит, беру")
+                stale = await client.post(f"{root}/payment", json={"offer_id": "central-80-fast", "price_rub": 4000})
+                self.assertEqual(stale.status_code, 409)
+                self.assertEqual(calls, [])
                 rejected = await client.post(f"{root}/payment")
                 self.assertEqual(rejected.status_code, 422)
                 attempts = await asyncio.gather(client.post(f"{root}/payment"), client.post(f"{root}/payment"))
                 self.assertEqual(sorted(response.status_code for response in attempts), [200, 409])
                 repeated = await client.post(f"{root}/payment")
                 self.assertEqual(repeated.json()["payment_id"], "test-payment")
+                locked = await client.post(f"{root}/messages", json={"message": "Уменьшите бюджет"})
+                self.assertIn("Платёж уже запрошен", locked.json()["message"])
+                self.assertEqual(locked.json()["selected"], "central-80-fast")
                 status = await client.get(f"{root}/payment")
                 self.assertEqual(status.json()["status"], "succeeded")
                 self.assertEqual(calls, ["create_payment", "create_payment", "get_payment"])
@@ -180,7 +187,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
 
         async def model(message, details, offers, now):
             if message == "Беру":
-                return Interpretation(selected_offer_id="vector-a5-100-fast")
+                return Interpretation(intent="select", selected_offer_id="vector-a5-100-fast", confirmation_text=message)
             return Interpretation(details=RequestDetails(
                 format="A5", color="color", sides=2, quantity=100, budget_rub=5000,
                 deadline=(now + timedelta(days=1)).replace(hour=12, minute=0),
@@ -212,3 +219,167 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 await client.post(f"{root}/messages", json={"message": "Беру"})
                 payment = await client.post(f"{root}/payment")
                 self.assertEqual(payment.json()["payment_id"], "vector-payment")
+
+    async def test_greeting_refusal_invalid_budget_and_price_question(self):
+        model_calls = []
+
+        async def model(message, details, offers, now):
+            model_calls.append(message)
+            if message == "привет":
+                return Interpretation(intent="greeting")
+            if message == "не хочу":
+                return Interpretation(intent="stop")
+            if "-5 000" in message:
+                return Interpretation(invalid_budget=True, details=RequestDetails(
+                    format="A5", color="color", sides=2, quantity=100,
+                    deadline=(now + timedelta(days=1)).replace(hour=12, minute=0),
+                ))
+            if "3000" in message:
+                self.assertEqual(details.quantity, 100)
+                self.assertIsNone(details.budget_rub)
+                return Interpretation(details=details.model_copy(update={"budget_rub": 3000}))
+            return Interpretation(intent="price", details=RequestDetails(quantity=50))
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                order = await client.post("/api/conversations", json={"catalog": "central"})
+                messages = f"/api/conversations/{order.json()['id']}/messages"
+                turns = (
+                    ("привет", "Здравствуйте!"),
+                    ("не хочу", "Хорошо, остановимся."),
+                    ("Нужно 100 цветных двусторонних листовок А5 завтра к 12:00. Бюджет до -5 000 ₽.", "Бюджет должен быть больше нуля"),
+                    ("бюджет стал меньше, 3000", "В бюджет 3 000 ₽ ни один вариант не укладывается"),
+                    ("а 50 листовок, сколько по цене?", "Для 50 шт. в прайсе нет цены. Ближайший тираж — 80 шт., от 3 600 ₽."),
+                )
+                for text, expected in turns:
+                    response = await client.post(messages, json={"message": text})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(expected, response.json()["message"])
+                    self.assertEqual(response.json()["offers"], [])
+                self.assertEqual(len(model_calls), 5)
+
+    async def test_repeating_a_quote_does_not_select_it_and_prepayment_edits_are_allowed(self):
+        async def model(message, details, offers, now):
+            if message == "как дела?":
+                return Interpretation(intent="small_talk")
+            if message == "будет скидка?":
+                return Interpretation(intent="discount")
+            if "послезавтра" in message:
+                return Interpretation(
+                    details=RequestDetails(deadline_date=(now + timedelta(days=2)).date()), asks_discount=True,
+                )
+            standard = RequestDetails(
+                format="A5", color="color", sides=2, quantity=100,
+                deadline=(now + timedelta(days=1)).replace(hour=16, minute=0),
+                budget_rub=4000 if "4000" in message else 5000,
+            )
+            if message == "Беру":
+                self.assertTrue(offers)
+                return Interpretation(intent="select", selected_offer_id="central-100-standard", confirmation_text=message)
+            return Interpretation(details=standard, selected_offer_id="central-100-standard")
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                order = (await client.post("/api/conversations", json={"catalog": "central"})).json()["id"]
+                root = f"/api/conversations/{order}"
+
+                async def send(text):
+                    response = await client.post(f"{root}/messages", json={"message": text})
+                    self.assertEqual(response.status_code, 200)
+                    return response.json()
+
+                self.assertIn("спасибо", (await send("как дела?"))["message"])
+                self.assertIsNone((await send("Нужно 100 листовок завтра к 16:00"))["selected"])
+                self.assertIsNone((await send("Нужно 100 листовок завтра к 16:00"))["selected"])
+                later = await send("время изменилось, нужно к послезавтра\nбудет скидка?")
+                self.assertIn("К какому времени", later["message"])
+                self.assertIn("Скидки в прайсе не указаны", later["message"])
+                self.assertEqual(later["offers"], [])
+                self.assertEqual((await send("будет скидка?"))["offers"], [])
+                await send("Нужно 100 листовок завтра к 16:00")
+                self.assertEqual((await send("Беру"))["selected"], "central-100-standard")
+                _, old_revision = conversations.load_conversation(order)
+                revised = await send("бюджет еще меньше 4000")
+                self.assertIsNone(revised["selected"])
+                self.assertEqual(conversations.load_conversation(order)[0].details.budget_rub, 4000)
+                self.assertEqual(reserve_payment(order, 4400, old_revision), (False, None))
+                self.assertEqual((await client.post(f"{root}/payment")).status_code, 409)
+
+    async def test_date_without_time_stays_unresolved_across_budget_and_quantity_updates(self):
+        now = datetime(2026, 12, 5, 14, tzinfo=MOSCOW)
+
+        async def model(text, details, offers, current_time):
+            if text == "дата поменялась на 10.12.26":
+                return Interpretation(details=RequestDetails(deadline_date=date(2026, 12, 10)))
+            if text == "бюджет увеличился до 10000":
+                return Interpretation(details=RequestDetails(budget_rub=10_000))
+            if text == "нужно 200 листовок":
+                return Interpretation(details=RequestDetails(quantity=200))
+            self.assertEqual(details.deadline_date, date(2026, 12, 10))
+            return Interpretation(details=RequestDetails(deadline=datetime(2026, 12, 10, 12, tzinfo=MOSCOW)))
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+            patch.object(routes, "datetime") as clock,
+        ):
+            clock.now.return_value = now
+            order_id = uuid4().hex
+            conversations.create_conversation(order_id, Conversation(catalog="central", details=RequestDetails(
+                format="A5", color="color", sides=2, quantity=100, budget_rub=5000,
+                deadline=datetime(2026, 12, 6, 12, tzinfo=MOSCOW),
+            )))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                root = f"/api/conversations/{order_id}/messages"
+                for text in ("дата поменялась на 10.12.26", "бюджет увеличился до 10000", "нужно 200 листовок"):
+                    response = (await client.post(root, json={"message": text})).json()
+                    self.assertIn("К какому времени 10.12", response["message"])
+                    self.assertEqual(response["offers"], [])
+                offer = (await client.post(root, json={"message": "к 12:00"})).json()
+                self.assertIn("до 10.12, 12:00", offer["message"])
+                self.assertEqual(offer["offers"][0]["price_rub"], 6800)
+                self.assertTrue(offer["offers"][0]["ready_at"].startswith("2026-12-07T16:00"))
+
+    async def test_unit_price_with_typo_uses_catalog_without_changing_draft(self):
+        calls = []
+        now = datetime(2026, 12, 5, 14, tzinfo=MOSCOW)
+
+        async def model(text, details, offers, current_time):
+            calls.append(text)
+            if "лситовка" in text:
+                return Interpretation(intent="unit_price")
+            return Interpretation(details=RequestDetails(quantity=20, budget_rub=1000))
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+            patch.object(routes, "datetime") as clock,
+        ):
+            clock.now.return_value = now
+            order_id = uuid4().hex
+            conversations.create_conversation(order_id, Conversation(catalog="central", details=RequestDetails(
+                format="A5", color="color", sides=2, quantity=100, budget_rub=5000,
+                deadline=datetime(2026, 12, 6, 12, tzinfo=MOSCOW),
+            )))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                root = f"/api/conversations/{order_id}/messages"
+                revised = (await client.post(root, json={"message": "количество изменилось: нужно 20 листовок\nбюджет 1000"})).json()
+                self.assertIn("В прайсе нет тиража 20 шт.", revised["message"])
+                self.assertEqual(revised["offers"], [])
+                answer = (await client.post(root, json={"message": "сколько одна лситовка стоит?"})).json()
+                self.assertIn("В тираже 80 шт. за 3 600 ₽ одна листовка стоит 45 ₽", answer["message"])
+                self.assertEqual(answer["offers"], [])
+                self.assertIsNone(answer["selected"])
+            details = conversations.load_conversation(order_id)[0].details
+            self.assertEqual((details.quantity, details.budget_rub), (20, 1000))
+            self.assertEqual(len(calls), 2)
