@@ -1,14 +1,10 @@
 import sqlite3
 from contextlib import closing
-from pathlib import Path
-
-
-DATABASE = Path.cwd() / "tirazh.sqlite3"
+from .database import connect
 
 
 def _open_database():
-    connection = sqlite3.connect(DATABASE)
-    connection.row_factory = sqlite3.Row
+    connection = connect()
     connection.execute("""CREATE TABLE IF NOT EXISTS payments (
         order_id TEXT PRIMARY KEY, amount_rub INTEGER NOT NULL, status TEXT NOT NULL,
         payment_id TEXT, url TEXT

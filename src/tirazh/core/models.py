@@ -35,3 +35,16 @@ class Offer(BaseModel):
     price_rub: int
     ready_at: datetime
     change: str
+
+
+class Message(BaseModel):
+    text: str
+    customer: bool
+
+
+class Conversation(BaseModel):
+    catalog: Literal["central", "north"]
+    details: RequestDetails = Field(default_factory=RequestDetails)
+    offers: list[Offer] = Field(default_factory=list)
+    selected: str | None = None
+    messages: list[Message] = Field(default_factory=list)
