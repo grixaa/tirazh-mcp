@@ -30,6 +30,8 @@
     #offers { display: grid; gap: 12px; }
     article { padding: 14px; border: 1px solid #d1d9cc; border-radius: 11px; display: grid; gap: 6px; }
     #payment { margin-top: 14px; display: grid; gap: 10px; }
+    #payment details { font-size: .9rem; }
+    #payment ol { padding-left: 1.4rem; margin-bottom: 0; }
     #notice { margin-top: 12px; color: #913829; }
     [hidden] { display: none !important; }
     @media (max-width: 700px) { .layout { grid-template-columns: 1fr; } }
@@ -171,11 +173,20 @@
     }
 
     function renderPayment(result) {
-      current.payment = result;
+      const tools = [...new Set([...(current.payment?.tools ?? []), ...(result.tools ?? [])])];
+      const recovered = result.recovered || current.payment?.recovered || false;
+      current.payment = { ...result, tools, recovered };
       remember();
       payment.hidden = false;
-      const labels = { pending: 'Ожидает оплаты', succeeded: 'Оплачено · подтверждено ЮKassa', canceled: 'Оплата отменена' };
+      const labels = {
+        creating: 'ЮKassa пока не подтвердила создание платежа',
+        pending: 'Ожидает оплаты',
+        waiting_for_capture: 'Ожидает подтверждения',
+        succeeded: 'Оплачено · подтверждено ЮKassa',
+        canceled: 'Оплата отменена',
+      };
       payment.replaceChildren(node('strong', labels[result.status] || result.status));
+      if (recovered) payment.append(node('p', 'Платёж найден в истории ЮKassa. Используем его для этого заказа.'));
       if (result.url && result.status === 'pending') {
         const link = node('a', 'Оплатить в ЮKassa');
         link.href = result.url;
@@ -185,9 +196,16 @@
         payment.append(link);
       }
       if (!['succeeded', 'canceled'].includes(result.status)) {
-        const check = node('button', 'Проверить оплату');
+        const check = node('button', result.status === 'creating' ? 'Найти платёж в ЮKassa' : 'Проверить оплату');
         check.onclick = () => run(async () => renderPayment(await api(`conversations/${conversation}/payment`)));
         payment.append(check);
+      }
+      if (tools.length) {
+        const trace = document.createElement('details');
+        const list = document.createElement('ol');
+        for (const tool of tools) list.append(node('li', tool));
+        trace.append(node('summary', 'Вызовы MCP ЮKassa'), list);
+        payment.append(trace);
       }
     }
 
@@ -220,7 +238,9 @@
       if (current.order) renderOrder(current.order);
       if (current.payment) {
         renderPayment(current.payment);
-        if (current.payment.status === 'pending') renderPayment(await api(`conversations/${conversation}/payment`));
+        if (['pending', 'creating'].includes(current.payment.status)) {
+          renderPayment(await api(`conversations/${conversation}/payment`));
+        }
       }
     }
 
