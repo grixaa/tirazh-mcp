@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Тираж — заказ печати</title>
+  <style>
+    :root { font-family: 'Segoe UI', sans-serif; color: #18392e; background: #eef1e8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 980px; margin: auto; padding: 36px 22px; }
+    header, .actions, form { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    header { justify-content: space-between; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: clamp(38px, 7vw, 66px); letter-spacing: -.07em; }
+    h2 { margin: 0 0 14px; font-size: 22px; }
+    h3 { margin: 0; font-size: 21px; }
+    p { margin: 0; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 20px; }
+    section { background: #fffdf6; border: 1px solid #d1d9cc; border-radius: 18px; padding: 20px; }
+    #log { min-height: 240px; max-height: 400px; overflow: auto; display: grid; align-content: start; gap: 10px; }
+    .message { padding: 11px 14px; background: #ecf0e6; border-radius: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+    .customer { background: #d6e7da; margin-left: 24px; }
+    #example { margin: 12px 0; }
+    textarea { width: 100%; resize: vertical; padding: 12px; border: 1px solid #899d8b; border-radius: 9px; }
+    button, textarea, select { font: inherit; }
+    button, select, a.pay { padding: 9px 12px; border: 1px solid #708979; border-radius: 8px; background: #fffdf6; color: #18392e; }
+    button, select { cursor: pointer; }
+    button:disabled { cursor: wait; opacity: .65; }
+    button.primary, a.pay { background: #254f3e; color: white; text-decoration: none; }
+    #offers { display: grid; gap: 12px; }
+    article { padding: 14px; border: 1px solid #d1d9cc; border-radius: 11px; display: grid; gap: 6px; }
+    #payment { margin-top: 14px; display: grid; gap: 10px; }
+    #notice { margin-top: 12px; color: #913829; }
+    [hidden] { display: none !important; }
+    @media (max-width: 700px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>Тираж</h1><p>Заказ печати листовок</p></div>
+      <div class="actions">
+        <select id="catalog" aria-label="Типография">
+          <option value="central">Центральная типография</option>
+          <option value="north">Северная типография</option>
+        </select>
+        <button id="reset" type="button">Новый заказ</button>
+      </div>
+    </header>
+    <div class="layout">
+      <section aria-labelledby="chat-title">
+        <h2 id="chat-title">Переписка</h2>
+        <div id="log" role="log" aria-live="polite"></div>
+        <button id="example" type="button">Подставить пример заявки</button>
+        <form id="chat">
+          <textarea id="message" rows="3" maxlength="2000" aria-label="Сообщение" placeholder="Что нужно напечатать?" required></textarea>
+          <button class="primary" type="submit">Отправить</button>
+        </form>
+        <p id="notice" role="status"></p>
+      </section>
+      <section aria-labelledby="order-title">
+        <h2 id="order-title">Варианты заказа</h2>
+        <div id="offers"><p>Предложения появятся после расчёта.</p></div>
+        <div id="payment" aria-live="polite" hidden></div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const get = id => document.getElementById(id);
+    const log = get('log');
+    const offers = get('offers');
+    const payment = get('payment');
+    const input = get('message');
+    const money = new Intl.NumberFormat('ru-RU');
+    const date = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow' });
+    const sessionKey = 'tirazh.active-order.v1';
+    let conversation;
+    let current;
+    let busy = false;
+
+    function node(tag, text) {
+      const item = document.createElement(tag);
+      item.textContent = text;
+      return item;
+    }
+
+    async function api(path, method = 'GET', data) {
+      const response = await fetch(`/api/${path}`, {
+        method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Запрос не выполнен.');
+      return result;
+    }
+
+    function displayMessage(text, customer) {
+      const item = node('p', text);
+      item.className = customer ? 'message customer' : 'message';
+      log.append(item);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function addMessage(text, customer = false) {
+      current.messages.push({ text, customer });
+      displayMessage(text, customer);
+      remember();
+    }
+
+    function remember() {
+      if (current.recovered) return;
+      try { sessionStorage.setItem(sessionKey, JSON.stringify(current)); }
+      catch { /* The current page remains usable if browser storage is disabled. */ }
+    }
+
+    function readHistory() {
+      try { return JSON.parse(sessionStorage.getItem(sessionKey)); }
+      catch { return null; }
+    }
+
+    async function run(callback) {
+      if (busy) return;
+      busy = true;
+      get('notice').textContent = '';
+      document.querySelectorAll('button, select').forEach(control => control.disabled = true);
+      try { await callback(); }
+      catch (error) { get('notice').textContent = error.message; }
+      finally {
+        busy = false;
+        document.querySelectorAll('button, select').forEach(control => control.disabled = false);
+      }
+    }
+
+    async function reset() {
+      conversation = (await api('conversations', 'POST', { catalog: get('catalog').value })).id;
+      current = { id: conversation, catalog: get('catalog').value, messages: [], order: null, payment: null };
+      if (new URLSearchParams(location.search).has('order')) history.replaceState(null, '', location.pathname);
+      get('chat').hidden = get('example').hidden = false;
+      log.replaceChildren();
+      offers.replaceChildren(node('p', 'Предложения появятся после расчёта.'));
+      get('order-title').textContent = 'Варианты заказа';
+      payment.replaceChildren();
+      payment.hidden = true;
+      input.value = '';
+      addMessage('Укажите формат, цветность, число сторон, тираж, желаемый срок и бюджет.');
+    }
+
+    function renderOrder(result) {
+      current.order = result;
+      remember();
+      offers.replaceChildren();
+      get('order-title').textContent = result.selected ? 'Выбранный заказ' : 'Варианты заказа';
+      const items = result.selected ? result.offers.filter(offer => offer.id === result.selected) : result.offers;
+      for (const offer of items) {
+        const card = document.createElement('article');
+        card.append(
+          node('h3', `${offer.quantity} шт. · ${money.format(offer.price_rub)} ₽`),
+          node('p', `${offer.format} · ${offer.color === 'color' ? 'цветная печать' : 'ч/б печать'} · ${offer.sides} стор.`),
+          node('p', `Готовность ${date.format(new Date(offer.ready_at))} мск`),
+          node('p', offer.change),
+        );
+        offers.append(card);
+      }
+      if (!items.length) offers.append(node('p', 'Предложений пока нет.'));
+      if (result.selected && !current.payment) {
+        const button = node('button', 'Получить ссылку на оплату');
+        button.className = 'primary';
+        button.onclick = () => run(async () => renderPayment(await api(`conversations/${conversation}/payment`, 'POST')));
+        payment.hidden = false;
+        payment.replaceChildren(button);
+      }
+    }
+
+    function renderPayment(result) {
+      current.payment = result;
+      remember();
+      payment.hidden = false;
+      const labels = { pending: 'Ожидает оплаты', succeeded: 'Оплачено · подтверждено ЮKassa', canceled: 'Оплата отменена' };
+      payment.replaceChildren(node('strong', labels[result.status] || result.status));
+      if (result.url && result.status === 'pending') {
+        const link = node('a', 'Оплатить в ЮKassa');
+        link.href = result.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.className = 'pay';
+        payment.append(link);
+      }
+      if (!['succeeded', 'canceled'].includes(result.status)) {
+        const check = node('button', 'Проверить оплату');
+        check.onclick = () => run(async () => renderPayment(await api(`conversations/${conversation}/payment`)));
+        payment.append(check);
+      }
+    }
+
+    function showRecoveredOrder() {
+      get('chat').hidden = get('example').hidden = true;
+      get('order-title').textContent = 'Статус заказа';
+      offers.replaceChildren(node('p', `Заказ ${conversation.slice(0, 8)}`));
+      displayMessage('Открыт платёж по ранее созданному заказу. Для оформления другого заказа нажмите «Новый заказ».', false);
+    }
+
+    async function restore() {
+      const saved = readHistory();
+      const order = new URLSearchParams(location.search).get('order');
+      if (/^[a-f0-9]{32}$/.test(order || '') && order !== saved?.id) {
+        conversation = order;
+        current = { id: order, catalog: get('catalog').value, messages: [], order: null, payment: null, recovered: true };
+        showRecoveredOrder();
+        renderPayment(await api(`conversations/${conversation}/payment`));
+        return;
+      }
+      if (!saved?.id) {
+        await reset();
+        return;
+      }
+      current = saved;
+      conversation = current.id;
+      get('catalog').value = current.catalog;
+      if (current.recovered) showRecoveredOrder();
+      for (const message of current.messages) displayMessage(message.text, message.customer);
+      if (current.order) renderOrder(current.order);
+      if (current.payment) {
+        renderPayment(current.payment);
+        if (current.payment.status === 'pending') renderPayment(await api(`conversations/${conversation}/payment`));
+      }
+    }
+
+    get('catalog').onchange = get('reset').onclick = () => run(reset);
+    get('example').onclick = () => {
+      input.value = 'Нужно 100 цветных двусторонних листовок А5 завтра к 12:00. Бюджет до 5 000 ₽.';
+      input.focus();
+    };
+    get('chat').onsubmit = event => {
+      event.preventDefault();
+      run(async () => {
+        const message = input.value.trim();
+        if (!message) return;
+        const result = await api(`conversations/${conversation}/messages`, 'POST', { message });
+        addMessage(message, true);
+        input.value = '';
+        addMessage(result.message);
+        renderOrder(result);
+      });
+    };
+    run(restore);
+  </script>
+</body>
+</html>

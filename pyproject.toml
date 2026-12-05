@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tirazh"
+version = "0.1.0"
+description = "Приём и оплата заказов на печать через MCP ЮKassa"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "mcp==1.22.0",
+    "pydantic>=2.11,<3",
+    "python-dotenv>=1,<2",
+    "uvicorn>=0.31,<1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tirazh = ["catalogs/*.csv", "web/*.html"]

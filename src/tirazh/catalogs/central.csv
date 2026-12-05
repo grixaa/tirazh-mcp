@@ -1,0 +1,6 @@
+id,format,color,sides,quantity,price_rub,days,hour
+central-80-fast,A5,color,2,80,4800,1,11
+central-100-fast,A5,color,2,100,5600,1,11
+central-100-standard,A5,color,2,100,4400,1,16
+central-80-standard,A5,color,2,80,3600,1,16
+central-200-standard,A5,color,2,200,6800,2,16

@@ -1,0 +1,5 @@
+id,format,color,sides,quantity,price_rub,days,hour
+north-80-fast,A5,color,2,80,4100,1,11
+north-100-fast,A5,color,2,100,4900,1,11
+north-100-standard,A5,color,2,100,3900,1,16
+north-80-standard,A5,color,2,80,3200,1,16

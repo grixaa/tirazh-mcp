@@ -1,0 +1,60 @@
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+
+DATABASE = Path.cwd() / "tirazh.sqlite3"
+
+
+def _open_database():
+    connection = sqlite3.connect(DATABASE)
+    connection.row_factory = sqlite3.Row
+    connection.execute("""CREATE TABLE IF NOT EXISTS payments (
+        order_id TEXT PRIMARY KEY, amount_rub INTEGER NOT NULL, status TEXT NOT NULL,
+        payment_id TEXT, url TEXT
+    )""")
+    return connection
+
+
+def reserve_payment(order_id: str, amount_rub: int) -> tuple[bool, sqlite3.Row | None]:
+    with closing(_open_database()) as database, database:
+        claimed = database.execute(
+            """INSERT INTO payments VALUES (?, ?, 'creating', NULL, NULL)
+            ON CONFLICT(order_id) DO UPDATE SET status = 'creating'
+            WHERE payments.status = 'receipt_rejected' AND payments.payment_id IS NULL""",
+            (order_id, amount_rub),
+        ).rowcount
+        previous = None if claimed else database.execute(
+            "SELECT * FROM payments WHERE order_id = ?", (order_id,),
+        ).fetchone()
+    return bool(claimed), previous
+
+
+def mark_receipt_rejected(order_id: str) -> None:
+    with closing(_open_database()) as database, database:
+        database.execute(
+            "UPDATE payments SET status = 'receipt_rejected' WHERE order_id = ? AND status = 'creating'",
+            (order_id,),
+        )
+
+
+def save_payment(order_id: str, payment_id: str, status: str, url: str | None) -> None:
+    with closing(_open_database()) as database, database:
+        database.execute(
+            "UPDATE payments SET status = ?, payment_id = ?, url = ? WHERE order_id = ?",
+            (status, payment_id, url, order_id),
+        )
+
+
+def load_payment(order_id: str) -> sqlite3.Row | None:
+    with closing(_open_database()) as database:
+        return database.execute("SELECT * FROM payments WHERE order_id = ?", (order_id,)).fetchone()
+
+
+def update_status(order_id: str, status: str) -> str:
+    with closing(_open_database()) as database, database:
+        database.execute(
+            "UPDATE payments SET status = ? WHERE order_id = ? AND status NOT IN ('succeeded', 'canceled')",
+            (status, order_id),
+        )
+        return database.execute("SELECT status FROM payments WHERE order_id = ?", (order_id,)).fetchone()[0]
