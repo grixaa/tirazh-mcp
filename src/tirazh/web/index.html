@@ -76,6 +76,7 @@
     const money = new Intl.NumberFormat('ru-RU');
     const date = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow' });
     const sessionKey = 'tirazh.active-order.v1';
+    const greeting = 'Укажите формат, цветность, число сторон, тираж, желаемый срок и бюджет.';
     let conversation;
     let current;
     let busy = false;
@@ -91,7 +92,11 @@
         method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Запрос не выполнен.');
+      if (!response.ok) {
+        const error = new Error(typeof result.detail === 'string' ? result.detail : 'Запрос не выполнен.');
+        error.status = response.status;
+        throw error;
+      }
       return result;
     }
 
@@ -143,7 +148,7 @@
       payment.replaceChildren();
       payment.hidden = true;
       input.value = '';
-      addMessage('Укажите формат, цветность, число сторон, тираж, желаемый срок и бюджет.');
+      addMessage(greeting);
     }
 
     function renderOrder(result) {
@@ -232,6 +237,18 @@
       }
       current = saved;
       conversation = current.id;
+      if (!current.recovered) {
+        try {
+          const stored = await api(`conversations/${conversation}`);
+          current.catalog = stored.catalog;
+          current.messages = [{ text: greeting, customer: false }, ...stored.messages];
+          current.order = stored.messages.length ? stored : null;
+          remember();
+        } catch (error) {
+          if (error.status !== 404) throw error;
+          if (!current.payment) get('notice').textContent = 'Этот заказ начат до обновления приложения. Для продолжения начните новый заказ.';
+        }
+      }
       get('catalog').value = current.catalog;
       if (current.recovered) showRecoveredOrder();
       for (const message of current.messages) displayMessage(message.text, message.customer);
@@ -241,6 +258,9 @@
         if (['pending', 'creating'].includes(current.payment.status)) {
           renderPayment(await api(`conversations/${conversation}/payment`));
         }
+      } else if (current.order?.selected) {
+        try { renderPayment(await api(`conversations/${conversation}/payment`)); }
+        catch (error) { if (error.status !== 404) throw error; }
       }
     }
 

@@ -1,39 +1,28 @@
 import asyncio
 import logging
 import os
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from ..core.catalog import CATALOGS, MOSCOW, find_offers
-from ..core.models import Offer, RequestDetails
+from ..core.catalog import CATALOGS, MOSCOW
+from ..core.checkout import apply_interpretation
+from ..core.models import Conversation, Message
 from ..integrations.llm import interpret
 from ..integrations.yookassa import ReceiptRequiredError, call_payment_tool, check_payment, payment_link
+from ..storage import conversations
 from ..storage.payments import load_payment, mark_receipt_rejected, reserve_payment, save_payment, update_status
 
 
 INDEX = Path(__file__).resolve().parents[1] / "web" / "index.html"
 log = logging.getLogger(__name__)
 router = APIRouter()
-
-
-@dataclass
-class Conversation:
-    catalog: str
-    details: RequestDetails = field(default_factory=RequestDetails)
-    offers: list[Offer] = field(default_factory=list)
-    selected: str | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-conversations: dict[str, Conversation] = {}
 
 
 class NewConversation(BaseModel):
@@ -52,30 +41,38 @@ async def home():
 @router.post("/api/conversations")
 async def create_conversation(request: NewConversation):
     session_id = uuid4().hex
-    conversations[session_id] = Conversation(request.catalog)
+    conversations.create_conversation(session_id, Conversation(catalog=request.catalog))
     return {"id": session_id, "catalog": CATALOGS[request.catalog]}
 
 
-def get_conversation(session_id: str) -> Conversation:
-    if session_id not in conversations:
+def get_conversation(session_id: str) -> tuple[Conversation, int]:
+    stored = conversations.load_conversation(session_id)
+    if stored is None:
         raise HTTPException(404, "Начните новый заказ.")
-    return conversations[session_id]
+    return stored
 
 
-def conversation_view(conversation: Conversation, message: str):
-    return {"message": message, "offers": conversation.offers, "selected": conversation.selected}
+@router.get("/api/conversations/{session_id}")
+async def conversation_status(session_id: str, response: Response):
+    conversation, _ = get_conversation(session_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "catalog": conversation.catalog, "messages": conversation.messages,
+        "offers": conversation.offers, "selected": conversation.selected,
+    }
 
 
 @router.post("/api/conversations/{session_id}/messages")
 async def chat(session_id: str, request: ChatMessage):
-    conversation = get_conversation(session_id)
-    async with conversation.lock:
-        if conversation.selected:
-            return conversation_view(conversation, "Вариант выбран. Проверьте условия или начните новый заказ.")
-
-        now = datetime.now(MOSCOW)
+    conversation, revision = get_conversation(session_id)
+    text = request.message.strip()
+    if not text:
+        raise HTTPException(422, "Введите сообщение.")
+    if conversation.selected:
+        message = "Вариант выбран. Проверьте условия или начните новый заказ."
+    else:
         try:
-            result = await interpret(request.message, conversation.details, conversation.offers, now)
+            result = await interpret(text, conversation.details, conversation.offers, datetime.now(MOSCOW))
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             log.warning("Провайдер модели вернул HTTP %d", status)
@@ -93,43 +90,25 @@ async def chat(session_id: str, request: ChatMessage):
                 raise HTTPException(503, "Укажите LLM_BASE_URL и LLM_MODEL в локальном .env.") from exc
             raise HTTPException(502, "Модель не ответила корректно. Повторите сообщение.") from exc
 
-        if result.unsupported_request:
-            conversation.offers = []
-            return conversation_view(conversation, "Сейчас здесь можно оформить печать листовок.")
-        if result.selected_offer_id and any(offer.id == result.selected_offer_id for offer in conversation.offers):
-            conversation.selected = result.selected_offer_id
-            return conversation_view(conversation, "Вариант выбран. Проверьте тираж, сумму и срок перед оплатой.")
+        message = apply_interpretation(conversation, result, datetime.now(MOSCOW))
 
-        details = result.details
-        conversation.details = details
-        missing = [
-            label for value, label in (
-                (details.format, "формат"), (details.color, "цветность"),
-                (details.sides, "число сторон"), (details.quantity, "тираж"),
-                (details.deadline and details.deadline.tzinfo, "дату и время готовности"),
-            ) if value is None
-        ]
-        if missing:
-            conversation.offers = []
-            return conversation_view(conversation, f"Уточните, пожалуйста: {', '.join(missing)}.")
-
-        conversation.offers = find_offers(conversation.catalog, details, now)
-        if not conversation.offers:
-            return conversation_view(conversation, "В прайсе нет подходящего варианта. Можно изменить параметры заказа.")
-        message = (
-            "Нашлись варианты по вашим условиям. Какой выбираете?"
-            if conversation.offers[0].change == "Все условия соблюдены"
-            else "Все условия одновременно выполнить нельзя. Вот варианты, где меняется одно условие."
-        )
-        return conversation_view(conversation, message)
+    conversation.messages.extend((Message(text=text, customer=True), Message(text=message, customer=False)))
+    if not conversations.save_conversation(session_id, revision, conversation):
+        raise HTTPException(409, "Переписка обновилась в другой вкладке. Обновите страницу и повторите сообщение.")
+    return {"message": message, "offers": conversation.offers, "selected": conversation.selected}
 
 
 @router.post("/api/conversations/{session_id}/payment")
 async def start_payment(session_id: str):
-    conversation = get_conversation(session_id)
+    existing = load_payment(session_id)
+    if existing and existing["payment_id"]:
+        return {key: existing[key] for key in ("status", "payment_id", "url")}
+    conversation, _ = get_conversation(session_id)
     offer = next((offer for offer in conversation.offers if offer.id == conversation.selected), None)
     if offer is None:
         raise HTTPException(409, "Сначала выберите вариант заказа.")
+    if offer.ready_at <= datetime.now(MOSCOW):
+        raise HTTPException(409, "Срок готовности уже прошёл. Начните новый заказ с актуальным сроком.")
     if not os.getenv("YOOKASSA_MCP_TOKEN"):
         raise HTTPException(503, "Укажите YOOKASSA_MCP_TOKEN в локальном .env.")
 
@@ -188,7 +167,8 @@ async def recover_payment(session_id: str, amount_rub: int) -> dict:
 
 
 @router.get("/api/conversations/{session_id}/payment")
-async def payment_status(session_id: str):
+async def payment_status(session_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
     payment = load_payment(session_id)
     if not payment or payment["status"] == "receipt_rejected":
         raise HTTPException(404, "Зарегистрированный платёж пока не найден.")

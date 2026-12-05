@@ -12,9 +12,9 @@ import httpx
 from tirazh.api import routes
 from tirazh.app import app
 from tirazh.core.catalog import MOSCOW
-from tirazh.core.models import Interpretation, Offer, RequestDetails
+from tirazh.core.models import Conversation, Interpretation, Offer, RequestDetails
 from tirazh.integrations.yookassa import ReceiptRequiredError
-from tirazh.storage import payments
+from tirazh.storage import conversations, database
 
 
 class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
@@ -46,7 +46,7 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
 
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(payments, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
             patch.object(routes, "interpret", model),
             patch.object(routes, "call_payment_tool", mcp),
             patch.dict(os.environ, {"YOOKASSA_MCP_TOKEN": "test-fixture"}),
@@ -72,6 +72,9 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
 
                 selection = await client.post(f"{root}/messages", json={"message": "80 хватит, беру"})
                 self.assertEqual(selection.json()["selected"], "central-80-fast")
+                restored = (await client.get(root)).json()
+                self.assertEqual(restored["selected"], "central-80-fast")
+                self.assertEqual(restored["messages"][-2]["text"], "80 хватит, беру")
                 rejected = await client.post(f"{root}/payment")
                 self.assertEqual(rejected.status_code, 422)
                 attempts = await asyncio.gather(client.post(f"{root}/payment"), client.post(f"{root}/payment"))
@@ -105,19 +108,19 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(arguments, {"id": pay["id"]})
             return pay
 
-        conversation = routes.Conversation("central")
+        conversation = Conversation(catalog="central")
         conversation.offers = [Offer(
             id="central-80-fast", format="A5", color="color", sides=2, quantity=80,
-            price_rub=4800, ready_at=datetime.now(MOSCOW), change="Тираж 80 шт.",
+            price_rub=4800, ready_at=datetime.now(MOSCOW) + timedelta(days=1), change="Тираж 80 шт.",
         )]
         conversation.selected = "central-80-fast"
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(payments, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
             patch.object(routes, "call_payment_tool", mcp),
-            patch.dict(routes.conversations, {order_id: conversation}),
             patch.dict(os.environ, {"YOOKASSA_MCP_TOKEN": "test-fixture"}),
         ):
+            conversations.create_conversation(order_id, conversation)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
                 self.assertEqual((await client.post(order_url)).json()["status"], "creating")
                 self.assertEqual((await client.get(order_url)).json()["status"], "creating")
@@ -127,3 +130,44 @@ class CheckoutSmokeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(recovered["url"], pay["confirmation_url"])
                 self.assertEqual((await client.post(order_url)).json()["payment_id"], pay["id"])
         self.assertEqual(calls, ["create_payment", "get_payments", "get_payments", "get_payment"])
+
+    async def test_two_parallel_messages_cannot_overwrite_the_same_revision(self):
+        pending = 0
+        ready = asyncio.Event()
+
+        async def model(*args):
+            nonlocal pending
+            pending += 1
+            if pending == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            return Interpretation()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "interpret", model),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                order = await client.post("/api/conversations", json={"catalog": "central"})
+                order_url = f"/api/conversations/{order.json()['id']}"
+                requests = [client.post(f"{order_url}/messages", json={"message": text}) for text in ("А5", "А4")]
+                self.assertEqual(sorted(response.status_code for response in await asyncio.gather(*requests)), [200, 409])
+                self.assertEqual(len((await client.get(order_url)).json()["messages"]), 2)
+
+    async def test_expired_offer_cannot_start_a_payment(self):
+        order_id = uuid4().hex
+        offer = Offer(
+            id="expired", format="A5", color="color", sides=2, quantity=80, price_rub=4800,
+            ready_at=datetime.now(MOSCOW) - timedelta(hours=1), change="",
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(database, "DATABASE", Path(directory) / "test.sqlite3"),
+            patch.object(routes, "call_payment_tool") as mcp,
+        ):
+            conversations.create_conversation(order_id, Conversation(catalog="central", offers=[offer], selected=offer.id))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                result = await client.post(f"/api/conversations/{order_id}/payment")
+        self.assertEqual(result.status_code, 409)
+        mcp.assert_not_called()
